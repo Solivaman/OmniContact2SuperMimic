@@ -211,6 +211,8 @@ class Learner:
             tracking_weights=getattr(args, "tracking_weights", None),
             action_rate_weight=getattr(args, "action_rate_weight", -0.1),
             action_l2_weight=getattr(args, "action_l2_weight", 0.0),
+            ankle_pos_weight=getattr(args, "ankle_pos_weight", 0.0),
+            swing_z_penalty_weight=getattr(args, "swing_z_penalty_weight", 0.0),
             box_goal=self.box_features,
             fused_rotations=self.box_features and getattr(args, "fused_rotations", False),
         ).to(self.device)
@@ -364,7 +366,7 @@ class Learner:
         with self.autocast():
             return critic_fn(states, goals, contexts).reshape(-1).float()
 
-    def _continuation(self, after, target, task_alive):
+    def _continuation(self, after, target, task_alive, ankle_z=None):
         fallen = (after[:, 2] - target[:, 99]).abs() > .5
         valid = task_alive & ~fallen
         return valid.float(), valid
@@ -393,7 +395,8 @@ class Learner:
         dropped = (slip_frames >= 3) & (after[:, 73] < target[:, 106]-.15)
         bad_box = (after[:, 73] - target[:, 106]).abs() > .5
         task_alive = ~(dropped | bad_box) & (remaining > step_num_next)
-        cont, within_boundary = self._continuation(after, target, task_alive)
+        ankle_z = next_fk.index_select(-3, self.geo.flow_ids)[..., 3:5, 2, 3]
+        cont, within_boundary = self._continuation(after, target, task_alive, ankle_z=ankle_z)
         reward = reward - self.args.drop_penalty * dropped.float()
         obs = self.geo.observation(after, action, ctx, fk=next_fk)
         noise_std = getattr(self, "_obs_noise_std", None)
@@ -688,10 +691,10 @@ def _pack_segments(replay):
 
 def _eval_episode_worker(spec):
     (sim_root, motion_dir, seed, cfgen_ratio, cfgen_goal_noise_std_m,
-     goal_mode, drop_penalty, encoder_width, decoder_width, actor_state, jobs) = spec
+     goal_mode, drop_penalty, encoder_width, decoder_width, actor_state, jobs, solid_tables) = spec
     net = _CpuEvalNet(sim_root, goal_mode, drop_penalty, encoder_width, decoder_width, actor_state)
     env = CarryEnv(sim_root, motion_dir, seed=seed, split="val", cfgen_ratio=cfgen_ratio,
-                   cfgen_goal_noise_std_m=cfgen_goal_noise_std_m, v7=net.box_features)
+                   cfgen_goal_noise_std_m=cfgen_goal_noise_std_m, v7=net.box_features, solid_tables=solid_tables)
     all_paths = list(env.paths)
     replay = Replay(65536, seed)
     collector = Collector(env, net, replay, np.random.default_rng(seed))
@@ -723,13 +726,13 @@ def _eval_val_pack_worker(spec):
     from .official_pool import load_official_pack
 
     (sim_root, val_pack_path, seed, goal_mode, drop_penalty,
-     encoder_width, decoder_width, actor_state, job_indices) = spec
+     encoder_width, decoder_width, actor_state, job_indices, solid_tables) = spec
     val_clips, _ = load_official_pack(val_pack_path)
     subset = tuple(val_clips[i] for i in job_indices)
     del val_clips
     net = _CpuEvalNet(sim_root, goal_mode, drop_penalty, encoder_width, decoder_width, actor_state)
     env = CarryEnv(sim_root, None, seed=seed, split="val", cfgen_ratio=1.0,
-                   cfgen_goal_noise_std_m=0.0, v7=net.box_features, cfgen_pool=subset)
+                   cfgen_goal_noise_std_m=0.0, v7=net.box_features, cfgen_pool=subset, solid_tables=solid_tables)
     replay = Replay(max(8192, len(subset) * 2000), seed)
     collector = Collector(env, net, replay, np.random.default_rng(seed))
     ep_records = []
@@ -793,6 +796,7 @@ def _summarize_eval_results(episodes, segments, net, *, ep_records=None, sources
 @torch.no_grad()
 def validate(net, args):
     eval_workers = getattr(args, "eval_workers", 1)
+    solid_tables = bool(getattr(args, "solid_tables", False))
     val_pack = getattr(args, "val_pack", None)
     if val_pack is not None:
         from .official_pool import load_official_pack
@@ -806,7 +810,7 @@ def validate(net, args):
             actor_state = {k: v.detach().cpu() for k, v in net.actor.state_dict().items()}
             specs = [
                 (args.sim_root, val_pack, args.seed + 811 + idx, args.goal_mode, args.drop_penalty,
-                 args.encoder_width, args.decoder_width, actor_state, bucket)
+                 args.encoder_width, args.decoder_width, actor_state, bucket, solid_tables)
                 for idx, bucket in enumerate(buckets) if bucket
             ]
             episodes = Counter()
@@ -822,7 +826,8 @@ def validate(net, args):
         else:
             env = CarryEnv(args.sim_root, None, seed=args.seed + 811, split="val",
                            cfgen_ratio=1.0, cfgen_goal_noise_std_m=0.0,
-                           v7=getattr(net, "box_features", False), cfgen_pool=val_clips)
+                           v7=getattr(net, "box_features", False), cfgen_pool=val_clips,
+                           solid_tables=solid_tables)
             all_pool = env.cfgen_pool
             replay = Replay(max(65536, n_eval * 2000), args.seed + 811)
             collector = Collector(env, net, replay, np.random.default_rng(args.seed + 811))
@@ -852,7 +857,7 @@ def validate(net, args):
         specs = [
             (args.sim_root, args.motion_dir, args.seed + 811 + idx, args.cfgen_ratio, cfgen_std,
              args.goal_mode, args.drop_penalty, args.encoder_width, args.decoder_width,
-             actor_state, bucket)
+             actor_state, bucket, solid_tables)
             for idx, bucket in enumerate(buckets) if bucket
         ]
         episodes = Counter()
@@ -866,7 +871,7 @@ def validate(net, args):
     else:
         env = CarryEnv(args.sim_root, args.motion_dir, seed=args.seed+811, split="val",
                        cfgen_ratio=args.cfgen_ratio, cfgen_goal_noise_std_m=cfgen_std,
-                       v7=getattr(net, "box_features", False))
+                       v7=getattr(net, "box_features", False), solid_tables=solid_tables)
         replay = Replay(max(65536, args.capacity), args.seed+811)
         collector = Collector(env, net, replay, np.random.default_rng(args.seed+811))
         for source in ("npz", "cfgen"):

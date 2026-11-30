@@ -28,6 +28,11 @@ def configure(parser):
     parser.add_argument("--balance-reward-weight", type=float, default=BALANCE_REWARD_WEIGHT)
     parser.add_argument("--action-rate-weight", type=float, default=ACTION_RATE_WEIGHT)
     parser.add_argument("--action-l2-weight", type=float, default=ACTION_L2_WEIGHT)
+    parser.add_argument("--ankle-pos-weight", type=float, default=0.0)
+    parser.add_argument("--swing-z-penalty-weight", type=float, default=0.0)
+    parser.add_argument("--swing-z-term-m", type=float, default=0.0)
+    parser.add_argument("--solid-tables", action=argparse.BooleanOptionalAction, default=False,
+                        help="Enable floor-reaching solid collidable pickup/place tables in Warp & MuJoCo eval")
     parser.add_argument("--obs-noise-scale", type=float, default=OBS_NOISE_SCALE)
     parser.add_argument("--critic-norm", action=argparse.BooleanOptionalAction, default=True,
                         help="Normalize Critic inputs online with RunningNorm")
@@ -53,6 +58,10 @@ def configure_objective(args):
         raise ValueError("V6 requires a finite nonnegative drop penalty")
     if not math.isfinite(args.balance_reward_weight) or args.balance_reward_weight < 0:
         raise ValueError("V6 requires a finite nonnegative balance reward weight")
+    for name in ("ankle_pos_weight", "swing_z_penalty_weight", "swing_z_term_m"):
+        val = float(getattr(args, name, 0.0))
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
     if not math.isfinite(args.obs_noise_scale) or args.obs_noise_scale < 0:
         raise ValueError("V6 requires a finite nonnegative obs-noise-scale")
     if not 0.0 <= args.teacher_init_fraction <= 1.0:
@@ -60,7 +69,7 @@ def configure_objective(args):
     if args.teacher_decay_iters < 0 or args.teacher_bc_weight < 0 or args.teacher_bc_batch < 1:
         raise ValueError("teacher decay, BC weight, and BC batch size must be valid nonnegative/positive values")
     args.tracking_weights = v6_tracking_weights(args.balance_reward_weight)
-    args.critic_value_max = v6_value_max(args.balance_reward_weight)
+    args.critic_value_max = v6_value_max(args.balance_reward_weight, extra_weight=args.ankle_pos_weight)
     return args
 
 

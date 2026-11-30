@@ -235,13 +235,16 @@ class CarryGeometry(nn.Module):
               "right_shoulder_roll_link", "right_elbow_link", "right_palm_link")
 
     def __init__(self, sim2sim_root, *, tracking_weights=None, action_rate_weight=-0.1,
-                 action_l2_weight=0.0, box_goal=False, fused_rotations=False):
+                 action_l2_weight=0.0, ankle_pos_weight=0.0, swing_z_penalty_weight=0.0,
+                 box_goal=False, fused_rotations=False):
         super().__init__()
         self.box_goal = box_goal
         self.fused_rotations = fused_rotations
         self.tracking_weights = dict(TRACKING_REWARD_WEIGHTS if tracking_weights is None else tracking_weights)
         self.action_rate_weight = float(action_rate_weight)
         self.action_l2_weight = float(action_l2_weight)
+        self.ankle_pos_weight = float(ankle_pos_weight)
+        self.swing_z_penalty_weight = float(swing_z_penalty_weight)
         root = Path(sim2sim_root)
         with (root/"policy/omnicontact/config/OmniContact.yaml").open() as f:
             config = yaml.safe_load(f)
@@ -496,6 +499,16 @@ class CarryGeometry(nn.Module):
             "joint_limit": -10.*limits.sum(-1),
             "foot_slip": -.1*(contacts[..., 4:]*feet_speed).sum(-1),
         }
+        if self.ankle_pos_weight != 0.0:
+            terms["ankle_pos"] = self.ankle_pos_weight * torch.exp(
+                -(ref_pos[..., 3:5, :] - pos[..., 3:5, :]).square().sum(-1).mean(-1) / (0.12 ** 2)
+            )
+        if self.swing_z_penalty_weight != 0.0:
+            ref_az = ref_pos[..., 3:5, 2]
+            act_az = pos[..., 3:5, 2]
+            high_swing = (ref_az > 0.14).to(act_az.dtype)
+            z_deficit = (ref_az - act_az).clamp_min(0.0) * high_swing
+            terms["swing_z_under"] = -self.swing_z_penalty_weight * (z_deficit / 0.10).square().sum(-1)
         if self.action_l2_weight != 0.0:
             terms["action_l2"] = self.action_l2_weight * action.square().sum(-1)
         return {name: DT*value for name, value in terms.items()}

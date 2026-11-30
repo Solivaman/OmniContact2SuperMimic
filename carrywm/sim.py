@@ -48,14 +48,51 @@ def _matrix(quat):
     return np.stack(values,axis=-1).reshape(*quat.shape[:-1],3,3)
 
 
-@lru_cache(maxsize=2)
-def _compile_scene(root, half, headless=False):
+def apply_solid_tables_xml(xml: ET.ElementTree) -> None:
+    """Patch MJCF XML in-memory to make pickup/place tables floor-reaching solid obstacles collidable with G1."""
+    floor = xml.find(".//geom[@name='floor']")
+    if floor is not None:
+        # Floor collides with G1 (1/1) and box_geom (4/3), skipping tables (2/5).
+        floor.set("contype", "8")
+        floor.set("conaffinity", "5")
+    table_def = xml.find(".//default[@class='table_plane']/geom")
+    if table_def is not None:
+        # Tables collide with G1 (1/1) and box_geom (4/3), skipping floor (8/5).
+        table_def.set("contype", "2")
+        table_def.set("conaffinity", "5")
+    pillar_specs = (
+        ("plane_1_holder", "plane_1_pillar", "0.55 0.14 0.14 1"),
+        ("plane_2_holder", "plane_2_pillar", "0.14 0.55 0.14 1"),
+    )
+    for holder_name, geom_name, rgba in pillar_specs:
+        holder = xml.find(f".//body[@name='{holder_name}']")
+        if holder is not None and holder.find(f"./geom[@name='{geom_name}']") is None:
+            ET.SubElement(
+                holder,
+                "geom",
+                {
+                    "name": geom_name,
+                    "type": "box",
+                    "pos": "0 0 -0.45",
+                    "size": "0.20 0.20 0.44",
+                    "friction": "1.0 0.02 0.001",
+                    "contype": "2",
+                    "conaffinity": "5",
+                    "rgba": rgba,
+                },
+            )
+
+
+@lru_cache(maxsize=4)
+def _compile_scene(root, half, headless=False, solid_tables=False):
     """Compile actual collision geometry, broadphase, mass and inertia per size."""
     scene = Path(root).resolve() / "g1_description" / "omnicontact_carry_box.xml"
     xml = ET.parse(scene)
     size = " ".join(str(v) for v in half)
     for name in ("box_geom", "ghost_box_geom"):
         xml.find(f".//geom[@name='{name}']").set("size", size)
+    if solid_tables:
+        apply_solid_tables_xml(xml)
     if headless:
         # The reference bodies and ghost G1 are visual overlays with no contacts.
         world = xml.find("worldbody")
@@ -80,15 +117,15 @@ def _compile_scene(root, half, headless=False):
     return model
 
 
-@lru_cache(maxsize=2)
-def _scene(root, half, headless=False):
+@lru_cache(maxsize=4)
+def _scene(root, half, headless=False, solid_tables=False):
     """Return a cached MjModel for the given box half-extents via fast base-model scaling."""
     root = Path(root).resolve()
     half_tup = tuple(float(v) for v in half)
     base_half = (0.15, 0.15, 0.15)
     if half_tup == base_half:
-        return _compile_scene(root, base_half, headless=headless)
-    base = _compile_scene(root, base_half, headless=headless)
+        return _compile_scene(root, base_half, headless=headless, solid_tables=solid_tables)
+    base = _compile_scene(root, base_half, headless=headless, solid_tables=solid_tables)
     model = copy.copy(base)
     half_arr = np.asarray(half_tup, dtype=np.float64)
     x, y, z = 2.0 * half_arr
@@ -178,7 +215,9 @@ class CarryEnv:
                  cfgen_goal_noise_std_m=None, v7=False, *, motion_split=None, cfgen_pool=None,
                  reset_sampling="failure", return_sampler_cfg=None, return_num_envs=1,
                  return_max_step_reward=1.0, return_device="cpu",
-                 box_mass_scale_range=(1.0, 1.0), box_friction_range=None):
+                 box_mass_scale_range=(1.0, 1.0), box_friction_range=None,
+                 solid_tables=False):
+        self.solid_tables = bool(solid_tables)
         if not 0 <= cfgen_ratio <= 1:
             raise ValueError("cfgen_ratio must be a probability")
         if cfgen_goal_noise_std_m is None:
@@ -231,7 +270,7 @@ class CarryEnv:
         self._done = True
 
     def _bind_scene(self, half):
-        model = _scene(self.root, tuple(half))
+        model = _scene(self.root, tuple(half), solid_tables=self.solid_tables)
         if self._has_box_dr:
             model = copy.copy(model)
             for field in (

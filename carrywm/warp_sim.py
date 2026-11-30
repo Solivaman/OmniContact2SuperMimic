@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import copy
 from functools import lru_cache
 import hashlib
+import math
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -96,7 +97,8 @@ def _pd_ctrl(target: wp.array2d[float], qpos: wp.array2d[float], qvel: wp.array2
 
 def finish_step_gpu(state, contacts, support, initial_box, goal, goal_on_floor,
                     env_index, clip_len, lifted, carried_steps, lost_steps, stable_steps,
-                    ref_z=None, ref_r22=None):
+                    ref_z=None, ref_r22=None, ref_ankle_z=None, act_ankle_z=None,
+                    swing_z_term_m=0.0):
     """Vectorized torch equivalent of CarryEnv._finish_step across all parallel worlds."""
     if ref_z is None or ref_r22 is None:
         raise ValueError("finish_step_gpu requires ref_z and ref_r22")
@@ -131,6 +133,9 @@ def finish_step_gpu(state, contacts, support, initial_box, goal, goal_on_floor,
         | ((state[:, 2] - ref_z).abs() > FALL_HEIGHT_ERR_M)
         | ((r22 - ref_r22).abs() > FALL_TILT_ERR)
     )
+    if swing_z_term_m > 0.0 and ref_ankle_z is not None and act_ankle_z is not None:
+        foot_clip = ((ref_ankle_z > 0.20) & ((ref_ankle_z - act_ankle_z) > swing_z_term_m)).any(dim=-1)
+        fallen = fallen | foot_clip
     timeout = (next_index == (clip_len - 1)) & ~(fallen | drop | success)
     done = drop | fallen | timeout | success
     return (next_index, next_lifted, next_carried, next_lost, next_stable,
@@ -356,9 +361,14 @@ class WarpCarryWorlds:
                  recovery_workers=None, use_cuda_graph=True, v7=False, gpu_recovery=False,
                  defer_recovery=False, *, motion_split=None, cfgen_pool=None,
                  reset_sampling="failure", return_sampler_cfg=None, return_max_step_reward=1.0,
-                 box_mass_scale_range=(1.0, 1.0), box_friction_range=None):
+                 box_mass_scale_range=(1.0, 1.0), box_friction_range=None,
+                 swing_z_term_m=0.0, solid_tables=False):
         if num_envs < 1 or nconmax < 1 or njmax < 1:
             raise ValueError("World count and contact/constraint capacities must be positive")
+        if not math.isfinite(swing_z_term_m) or swing_z_term_m < 0.0:
+            raise ValueError("swing_z_term_m must be finite and nonnegative")
+        self._swing_z_term_m = float(swing_z_term_m)
+        self._solid_tables = bool(solid_tables)
         box_mass_scale_range, box_friction_range = validate_box_dr(
             box_mass_scale_range, box_friction_range
         )
@@ -408,13 +418,18 @@ class WarpCarryWorlds:
             return_num_envs=num_envs, return_max_step_reward=return_max_step_reward,
             return_device=self.device,
             box_mass_scale_range=box_mass_scale_range, box_friction_range=box_friction_range,
+            solid_tables=self._solid_tables,
         )
         prototype._warp_owned = True
         self.stage_sampler = prototype.stage_sampler if v7 else None
-        model = _scene(prototype.root, (.15, .15, .15), headless=True)
+        model = _scene(prototype.root, (.15, .15, .15), headless=True, solid_tables=self._solid_tables)
         self._host = model
         self._box = model.geom("box_geom").id
         self._box_body = model.body("box").id
+        self._ankle_body_ids = (
+            int(model.body("left_ankle_pitch_link").id),
+            int(model.body("right_ankle_pitch_link").id),
+        )
         if self._box_friction_dr:
             model = copy.copy(model)
             model.geom_priority = model.geom_priority.copy()
@@ -493,6 +508,7 @@ class WarpCarryWorlds:
             self._qvel = wp.to_torch(self.d.qvel)
             self._ctrl = wp.to_torch(self.d.ctrl)
             self._mocap = wp.to_torch(self.d.mocap_pos)
+            self._xpos = wp.to_torch(self.d.xpos)
             self._pd = [torch.as_tensor(x, dtype=torch.float32, device=self.device)
                         for x in (e.default, e.scale, e.kp, e.kd, e.limit)]
             self._target_wp = wp.zeros((num_envs, 29), dtype=float)
@@ -874,6 +890,7 @@ class WarpCarryWorlds:
         ), dim=-1)
         if next_ref is not None:
             ref_pose = next_ref[:, 99:104]
+            ref_ankle_z = next_ref[:, (23, 30)] if self._swing_z_term_m > 0.0 else None
         else:
             next_idx = np.minimum(
                 self._env_index.detach().cpu().numpy() + 1,
@@ -881,6 +898,12 @@ class WarpCarryWorlds:
             )
             ref_rows = np.stack([self.envs[i].clip[int(next_idx[i]), 99:104] for i in range(self.num_envs)])
             ref_pose = torch.as_tensor(ref_rows, dtype=torch.float32, device=self.device)
+            if self._swing_z_term_m > 0.0:
+                ref_az_rows = np.stack([self.envs[i].clip[int(next_idx[i]), [23, 30]] for i in range(self.num_envs)])
+                ref_ankle_z = torch.as_tensor(ref_az_rows, dtype=torch.float32, device=self.device)
+            else:
+                ref_ankle_z = None
+        act_ankle_z = self._xpos[:, self._ankle_body_ids, 2] if self._swing_z_term_m > 0.0 else None
         ref_z = ref_pose[:, 0]
         ref_q = ref_pose[:, 1:5]
         ref_q_norm = ref_q / ref_q.norm(dim=-1, keepdim=True).clamp_min(1e-12)
@@ -890,6 +913,8 @@ class WarpCarryWorlds:
             states, contacts, support, self._initial_box, self._goal_gpu, self._goal_on_floor,
             self._env_index, self._clip_len, self._lifted, self._carried_steps,
             self._lost_steps, self._stable_steps, ref_z=ref_z, ref_r22=ref_r22,
+            ref_ankle_z=ref_ankle_z, act_ankle_z=act_ankle_z,
+            swing_z_term_m=self._swing_z_term_m,
         )
         self._env_index.copy_(next_index)
         self._lifted.copy_(next_lifted)

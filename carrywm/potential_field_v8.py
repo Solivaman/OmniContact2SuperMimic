@@ -1,5 +1,5 @@
 """Click-and-Traverse-inspired 2D potential field and coupled pelvis/box SE(2) carry planner."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import numpy as np
@@ -162,14 +162,29 @@ class PotentialField2D:
         grid_pts = np.stack((xx, yy), axis=-1)
 
         # Exact raw SDF and outward unit normal field on un-inflated obstacles.
-        self.sdf_raw = exact_point_sdf_2d(scene, grid_pts)
-        gx, gy = np.gradient(self.sdf_raw, self.voxel, self.voxel, edge_order=2)
-        bf = np.stack((gx, gy), axis=-1)
-        bnorm = np.linalg.norm(bf, axis=-1, keepdims=True)
-        self.bf_raw = np.divide(bf, np.maximum(bnorm, 1e-8), out=np.zeros_like(bf), where=bnorm > 1e-8)
+        self.sdf_transit = exact_point_sdf_2d(scene, grid_pts, include_tables=False)
+        self.bf_transit = self._sdf_normals(self.sdf_transit)
+        if scene.tables:
+            self.sdf_raw = exact_point_sdf_2d(scene, grid_pts, include_tables=True)
+            self.bf_raw = self._sdf_normals(self.sdf_raw)
+            self._tables_scene = replace(scene, boxes=(), cylinders=())
+            self.sdf_tables = exact_point_sdf_2d(self._tables_scene, grid_pts, include_tables=True)
+            self.bf_tables = self._sdf_normals(self.sdf_tables)
+            table_inf = min(self.inflate_radius, 0.24)
+            occ_inf = (self.sdf_transit <= self.inflate_radius) | (self.sdf_tables <= table_inf)
+            d_inf = np.minimum(
+                np.maximum(self.sdf_transit - self.inflate_radius, 0.0),
+                np.maximum(self.sdf_tables - table_inf, 0.0),
+            )
+        else:
+            self.sdf_raw = self.sdf_transit
+            self.bf_raw = self.bf_transit
+            self._tables_scene = None
+            self.sdf_tables = None
+            self.bf_tables = None
+            occ_inf = self.sdf_raw <= self.inflate_radius
+            d_inf = np.maximum(self.sdf_transit - self.inflate_radius, 0.0)
 
-        # Inflated obstacle mask for safe geodesic path guidance (avoid narrow-gap traps).
-        occ_inf = self.sdf_raw <= self.inflate_radius
         clear_r = 0.16
         dist_goal = np.hypot(xx - self.goal_xy[0], yy - self.goal_xy[1])
         occ_inf &= ~((dist_goal <= clear_r) & (self.sdf_raw > 0.02))
@@ -192,10 +207,47 @@ class PotentialField2D:
 
         self.T = _solve_eikonal_2d(occ_inf, goal_seed, self.voxel)
 
-        # Geodesic negative gradient + CAT progressive tangential blending near inflated boundary.
-        dtx, dty = np.gradient(self.T, self.voxel, self.voxel, edge_order=2)
+        # Free-cell-only gradient (avoids occupied boundary cliff) + tangential blend + saddle escape.
+        free = ~occ_inf
+        h = self.voxel
+        dtx = np.zeros_like(self.T)
+        both_x = free[2:, :] & free[:-2, :] & free[1:-1, :]
+        fwd_x = (~free[:-2, :]) & free[2:, :] & free[1:-1, :]
+        bwd_x = free[:-2, :] & (~free[2:, :]) & free[1:-1, :]
+        dtx[1:-1, :] = np.where(
+            both_x,
+            (self.T[2:, :] - self.T[:-2, :]) / (2.0 * h),
+            np.where(
+                fwd_x,
+                (self.T[2:, :] - self.T[1:-1, :]) / h,
+                np.where(bwd_x, (self.T[1:-1, :] - self.T[:-2, :]) / h, 0.0),
+            ),
+        )
+        edge_x0 = free[0, :] & free[1, :]
+        edge_x1 = free[-1, :] & free[-2, :]
+        dtx[0, edge_x0] = (self.T[1, edge_x0] - self.T[0, edge_x0]) / h
+        dtx[-1, edge_x1] = (self.T[-1, edge_x1] - self.T[-2, edge_x1]) / h
+
+        dty = np.zeros_like(self.T)
+        both_y = free[:, 2:] & free[:, :-2] & free[:, 1:-1]
+        fwd_y = (~free[:, :-2]) & free[:, 2:] & free[:, 1:-1]
+        bwd_y = free[:, :-2] & (~free[:, 2:]) & free[:, 1:-1]
+        dty[:, 1:-1] = np.where(
+            both_y,
+            (self.T[:, 2:] - self.T[:, :-2]) / (2.0 * h),
+            np.where(
+                fwd_y,
+                (self.T[:, 2:] - self.T[:, 1:-1]) / h,
+                np.where(bwd_y, (self.T[:, 1:-1] - self.T[:, :-2]) / h, 0.0),
+            ),
+        )
+        edge_y0 = free[:, 0] & free[:, 1]
+        edge_y1 = free[:, -1] & free[:, -2]
+        dty[edge_y0, 0] = (self.T[edge_y0, 1] - self.T[edge_y0, 0]) / h
+        dty[edge_y1, -1] = (self.T[edge_y1, -1] - self.T[edge_y1, -2]) / h
+
         g = np.stack((-dtx, -dty), axis=-1)
-        d_inf = np.maximum(self.sdf_raw - self.inflate_radius, 0.0)
+        g_mag = np.linalg.norm(g, axis=-1)
         proj = np.sum(g * self.bf_raw, axis=-1, keepdims=True)
         g_perp = g - proj * self.bf_raw
 
@@ -203,10 +255,55 @@ class PotentialField2D:
         smooth = t * t * (3.0 - 2.0 * t)
         w = (1.0 - smooth)[..., None]
         g_mix = (1.0 - w) * g + w * g_perp
+
+        mix_mag = np.linalg.norm(g_mix, axis=-1)
+        saddle = free & ((mix_mag < 0.15 * np.maximum(g_mag, 1e-6)) | (mix_mag < 0.05))
+        if np.any(saddle):
+            nx, ny = self.T.shape
+            offsets = (
+                (-1, 0, h),
+                (1, 0, h),
+                (0, -1, h),
+                (0, 1, h),
+                (-1, -1, math.sqrt(2.0) * h),
+                (-1, 1, math.sqrt(2.0) * h),
+                (1, -1, math.sqrt(2.0) * h),
+                (1, 1, math.sqrt(2.0) * h),
+            )
+            for ix, iy in np.argwhere(saddle):
+                t_cur = float(self.T[ix, iy])
+                best_score = np.inf
+                best_vec = None
+                for dx, dy, step_d in offsets:
+                    jx, jy = int(ix + dx), int(iy + dy)
+                    if 0 <= jx < nx and 0 <= jy < ny and free[jx, jy]:
+                        slope = (float(self.T[jx, jy]) - t_cur) / step_d
+                        if slope < 0.0:
+                            score = slope - 1e-6 * dy
+                            if score < best_score:
+                                best_score = score
+                                best_vec = np.array([float(dx), float(dy)], dtype=np.float64)
+                if best_vec is not None:
+                    best_vec /= float(np.linalg.norm(best_vec))
+                    if float(d_inf[ix, iy]) <= 0.02:
+                        bf_v = self.bf_raw[ix, iy]
+                        dot = float(np.dot(best_vec, bf_v))
+                        if dot < 0.0:
+                            best_vec = best_vec - dot * bf_v
+                    g_mix[ix, iy] = best_vec
+
         g_mix[occ_inf] = self.bf_raw[occ_inf]
 
         mag = np.linalg.norm(g_mix, axis=-1, keepdims=True)
         self.gf = np.divide(g_mix, np.maximum(mag, 1e-8), out=np.zeros_like(g_mix), where=mag > 1e-8)
+
+    def _sdf_normals(self, sdf: np.ndarray) -> np.ndarray:
+        if not np.isfinite(sdf).all():
+            return np.zeros((*sdf.shape, 2), dtype=np.float64)
+        gx, gy = np.gradient(sdf, self.voxel, self.voxel, edge_order=2)
+        bf = np.stack((gx, gy), axis=-1)
+        bnorm = np.linalg.norm(bf, axis=-1, keepdims=True)
+        return np.divide(bf, np.maximum(bnorm, 1e-8), out=np.zeros_like(bf), where=bnorm > 1e-8)
 
     def query_guidance(self, xy: np.ndarray) -> tuple[np.ndarray, float]:
         """Return (unit_guidance_dir_xy[2], geodesic_dist) at world XY."""
@@ -217,11 +314,25 @@ class PotentialField2D:
         t_val = float(_bilinear_sample(self.T, self.xv, self.yv, self.voxel, xy))
         return g.astype(np.float64), t_val
 
-    def query_repulsion(self, pts_xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def query_repulsion(self, pts_xy: np.ndarray, *, include_tables: bool = True) -> tuple[np.ndarray, np.ndarray]:
         """Return exact un-inflated 2D SDF[N] and interpolated outward normal BF[N, 2]."""
         pts = np.asarray(pts_xy, dtype=np.float64)
-        sdf = exact_point_sdf_2d(self.scene, pts)
-        bf = _bilinear_sample(self.bf_raw, self.xv, self.yv, self.voxel, pts)
+        use_tables = bool(include_tables and self.scene.tables)
+        sdf = exact_point_sdf_2d(self.scene, pts, include_tables=use_tables)
+        bf_field = self.bf_raw if use_tables else self.bf_transit
+        bf = _bilinear_sample(bf_field, self.xv, self.yv, self.voxel, pts)
+        norm = np.linalg.norm(bf, axis=-1, keepdims=True)
+        bf_unit = np.divide(bf, np.maximum(norm, 1e-8), out=np.zeros_like(bf), where=norm > 1e-8)
+        return sdf, bf_unit
+
+    def query_table_repulsion(self, pts_xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return exact 2D SDF[N] and outward unit normals[N, 2] with respect to solid tables only."""
+        pts = np.asarray(pts_xy, dtype=np.float64)
+        if self._tables_scene is None or self.bf_tables is None:
+            n_pts = pts.shape[:-1] if pts.ndim >= 2 else ()
+            return np.full(n_pts, np.inf, dtype=np.float64), np.zeros((*n_pts, 2), dtype=np.float64)
+        sdf = exact_point_sdf_2d(self._tables_scene, pts, include_tables=True)
+        bf = _bilinear_sample(self.bf_tables, self.xv, self.yv, self.voxel, pts)
         norm = np.linalg.norm(bf, axis=-1, keepdims=True)
         bf_unit = np.divide(bf, np.maximum(norm, 1e-8), out=np.zeros_like(bf), where=norm > 1e-8)
         return sdf, bf_unit
@@ -284,7 +395,7 @@ def _world_box_pose(
 
 def _body_clearance(scene: ObstacleScene, xy: np.ndarray, yaw: float) -> float:
     pts = _world_body_points(xy, yaw)
-    sdfs = exact_point_sdf_2d(scene, pts) - _BODY_MARGINS
+    sdfs = exact_point_sdf_2d(scene, pts, include_tables=True) - _BODY_MARGINS
     return float(sdfs.min())
 
 
@@ -313,8 +424,11 @@ def choose_preplace_pose(
 
     best_feasible = None
     best_fallback = None
-    for k in range(16):
-        yaw_cand = _wrap_angle(incoming_yaw + (2.0 * math.pi * k) / 16.0)
+    req_body_clr = 0.095 if scene.tables else 0.04
+    cand_yaws = [0.0, 0.5 * math.pi, math.pi, -0.5 * math.pi] + [
+        _wrap_angle(incoming_yaw + (2.0 * math.pi * k) / 16.0) for k in range(16)
+    ]
+    for yaw_cand in cand_yaws:
         fwd = np.array([math.cos(yaw_cand), math.sin(yaw_cand)], dtype=np.float64)
         rot = _rot2(yaw_cand)
         box_standoff_xy = goal_obj_xy - fwd * float(standoff)
@@ -322,7 +436,7 @@ def choose_preplace_pose(
 
         body_clr = _body_clearance(scene, pelvis_cand, yaw_cand)
         box_clr = exact_obb_clearance_2d(
-            scene, box_standoff_xy, _wrap_angle(yaw_cand + local_box_yaw), box_half_xy
+            scene, box_standoff_xy, _wrap_angle(yaw_cand + local_box_yaw), box_half_xy, include_tables=False
         )
         # Verify the Phase 24 forward lowering sweep does not hit non-target obstacles.
         sweep_clr = min(
@@ -331,6 +445,7 @@ def choose_preplace_pose(
                 box_standoff_xy + s * (goal_obj_xy - box_standoff_xy),
                 _wrap_angle(yaw_cand + local_box_yaw),
                 box_half_xy,
+                include_tables=False,
             )
             for s in (0.25, 0.5, 0.75, 1.0)
         )
@@ -338,7 +453,7 @@ def choose_preplace_pose(
         ang_pen = 0.15 * abs(_wrap_angle(yaw_cand - incoming_yaw))
         score = geo_t + ang_pen
 
-        if body_clr >= 0.04 and box_clr >= 0.05 and sweep_clr >= 0.02:
+        if body_clr >= req_body_clr and box_clr >= 0.05 and sweep_clr >= 0.02:
             if best_feasible is None or score < best_feasible[0]:
                 best_feasible = (score, pelvis_cand, yaw_cand)
         min_clr = min(body_clr, box_clr, sweep_clr)
@@ -366,12 +481,19 @@ def _rollout_once(
     k_tau: float,
     min_box_clearance: float,
     min_body_clearance: float,
+    carry_box_bottom_z: float | None = None,
     dt: float = 0.02,
     max_steps: int = 900,
 ) -> tuple[bool, np.ndarray, np.ndarray, dict]:
     scene = pf.scene
     box_local_pts = _box_perimeter_points(box_half_xy)
     box_margins = np.full(len(box_local_pts), 0.03, dtype=np.float64)
+    box_include_tables = bool(
+        scene.tables and (
+            carry_box_bottom_z is None
+            or any((tbl.center[2] + tbl.half[2] + 0.05 > float(carry_box_bottom_z)) for tbl in scene.tables)
+        )
+    )
 
     xy = start_xy.astype(np.float64).copy()
     yaw = float(start_yaw)
@@ -392,7 +514,9 @@ def _rollout_once(
     def record_clearances(p_xy: np.ndarray, p_yaw: float, turn_rate: float) -> tuple[float, float]:
         nonlocal min_box_clr, min_body_clr, min_turn_box_clr
         b_xy, b_yaw = _world_box_pose(p_xy, p_yaw, local_box_xy, local_box_yaw)
-        bx_c = exact_obb_clearance_2d(scene, b_xy, b_yaw, box_half_xy)
+        bx_c = exact_obb_clearance_2d(
+            scene, b_xy, b_yaw, box_half_xy, include_tables=True, box_bottom_z=carry_box_bottom_z
+        )
         bd_c = _body_clearance(scene, p_xy, p_yaw)
         min_box_clr = min(min_box_clr, bx_c)
         min_body_clr = min(min_body_clr, bd_c)
@@ -404,12 +528,16 @@ def _rollout_once(
 
     def step_clearance(xy_next: np.ndarray, yaw_next: float) -> tuple[float, float]:
         b_xy1, b_yaw1 = _world_box_pose(xy_next, yaw_next, local_box_xy, local_box_yaw)
-        bx1 = exact_obb_clearance_2d(scene, b_xy1, b_yaw1, box_half_xy)
+        bx1 = exact_obb_clearance_2d(
+            scene, b_xy1, b_yaw1, box_half_xy, include_tables=True, box_bottom_z=carry_box_bottom_z
+        )
         bd1 = _body_clearance(scene, xy_next, yaw_next)
         mid_xy = 0.5 * (xy + xy_next)
         mid_yaw = _wrap_angle(yaw + 0.5 * _wrap_angle(yaw_next - yaw))
         b_xym, b_yawm = _world_box_pose(mid_xy, mid_yaw, local_box_xy, local_box_yaw)
-        bxm = exact_obb_clearance_2d(scene, b_xym, b_yawm, box_half_xy)
+        bxm = exact_obb_clearance_2d(
+            scene, b_xym, b_yawm, box_half_xy, include_tables=True, box_bottom_z=carry_box_bottom_z
+        )
         return min(bx1, bxm), bd1
 
     reached_xy = False
@@ -436,23 +564,54 @@ def _rollout_once(
         else:
             d_nav = g_nav
 
-        # Sample body (+ carried box perimeter in coupled mode) on un-inflated SDF + BF.
-        pts_list = [_world_body_points(xy, yaw)]
+        # Separate transit obstacles (full d_safe) from solid tables (tight table_d_safe = 0.085 m)
+        # so nominal pickup/pre-place poses (body clearance ~0.11 m) do not experience spurious pushback.
+        body_pts = _world_body_points(xy, yaw)
+        sdf_tr_body, bf_tr_body = pf.query_repulsion(body_pts, include_tables=False)
+        pts_list = [body_pts]
         margins_list = [_BODY_MARGINS]
+        sdf_list = [sdf_tr_body]
+        bf_list = [bf_tr_body]
+        dsafe_list = [np.full(len(body_pts), float(d_safe), dtype=np.float64)]
+
+        box_pts = None
         if mode == "coupled":
             b_xy, b_yaw = _world_box_pose(xy, yaw, local_box_xy, local_box_yaw)
-            pts_list.append(b_xy[None, :] + box_local_pts @ _rot2(b_yaw).T)
+            box_pts = b_xy[None, :] + box_local_pts @ _rot2(b_yaw).T
+            sdf_tr_box, bf_tr_box = pf.query_repulsion(box_pts, include_tables=False)
+            pts_list.append(box_pts)
             margins_list.append(box_margins)
+            sdf_list.append(sdf_tr_box)
+            bf_list.append(bf_tr_box)
+            dsafe_list.append(np.full(len(box_pts), float(d_safe), dtype=np.float64))
+
+        if pf.scene.tables:
+            table_d_safe = 0.085
+            sdf_tb_body, bf_tb_body = pf.query_table_repulsion(body_pts)
+            pts_list.append(body_pts)
+            margins_list.append(_BODY_MARGINS)
+            sdf_list.append(sdf_tb_body)
+            bf_list.append(bf_tb_body)
+            dsafe_list.append(np.full(len(body_pts), table_d_safe, dtype=np.float64))
+            if box_pts is not None and box_include_tables:
+                sdf_tb_box, bf_tb_box = pf.query_table_repulsion(box_pts)
+                pts_list.append(box_pts)
+                margins_list.append(box_margins)
+                sdf_list.append(sdf_tb_box)
+                bf_list.append(bf_tb_box)
+                dsafe_list.append(np.full(len(box_pts), table_d_safe, dtype=np.float64))
+
         all_pts = np.vstack(pts_list)
         all_margins = np.concatenate(margins_list)
-
-        sdf_vals, bf_vals = pf.query_repulsion(all_pts)
+        sdf_vals = np.concatenate(sdf_list)
+        bf_vals = np.vstack(bf_list)
+        dsafe_vals = np.concatenate(dsafe_list)
         eff_dist = sdf_vals - all_margins
-        active = eff_dist < d_safe
+        active = eff_dist < dsafe_vals
         f_rep = np.zeros(2, dtype=np.float64)
         tau_rep = 0.0
         if np.any(active):
-            ratio = np.clip(1.0 - eff_dist[active] / max(d_safe, 1e-6), 0.0, 2.2)
+            ratio = np.clip(1.0 - eff_dist[active] / np.maximum(dsafe_vals[active], 1e-6), 0.0, 2.2)
             # Amplify repulsion if penetrating margin.
             mags = k_rep * (ratio * ratio)
             forces = mags[:, None] * bf_vals[active]
@@ -568,7 +727,9 @@ def _rollout_once(
                 yw = _wrap_angle(yaw + s * rem_yaw)
                 if mode == "coupled":
                     b_xy, b_yaw = _world_box_pose(xy, yw, local_box_xy, local_box_yaw)
-                    if exact_obb_clearance_2d(scene, b_xy, b_yaw, box_half_xy) < min_box_clearance:
+                    if exact_obb_clearance_2d(
+                        scene, b_xy, b_yaw, box_half_xy, include_tables=True, box_bottom_z=carry_box_bottom_z
+                    ) < min_box_clearance:
                         turn_ok = False
                         break
                 cand_xy.append(xy.copy())
@@ -578,7 +739,7 @@ def _rollout_once(
                 # Nudge outward along closest normal, rotate safely, then slide back to goal_xy.
                 b_xy, b_yaw = _world_box_pose(xy, yaw, local_box_xy, local_box_yaw)
                 b_pts = b_xy[None, :] + box_local_pts @ _rot2(b_yaw).T
-                sdfs, bfs = pf.query_repulsion(b_pts)
+                sdfs, bfs = pf.query_repulsion(b_pts, include_tables=box_include_tables)
                 n_out = bfs[int(np.argmin(sdfs))]
                 if np.linalg.norm(n_out) < 1e-6:
                     n_out = np.array([0.0, 1.0])
@@ -638,6 +799,9 @@ def plan_carry_se2_path(
     standoff: float = 0.30,
     min_box_clearance: float = 0.05,
     min_body_clearance: float = 0.04,
+    goal_xy_override: np.ndarray | None = None,
+    goal_yaw_override: float | None = None,
+    carry_box_bottom_z: float | None = None,
 ) -> SE2PlanResult:
     """Plan an obstacle-aware SE(2) carry trajectory for pelvis + carried box."""
     if mode not in ("coupled", "pelvis_only"):
@@ -657,16 +821,20 @@ def plan_carry_se2_path(
     best_attempt = None
     for attempt_idx, (inf_r, d_safe, k_rep, k_tau) in enumerate(schedules):
         try:
-            goal_xy, goal_yaw = choose_preplace_pose(
-                scene,
-                start_xy,
-                goal_obj_xy,
-                local_box_xy,
-                local_box_yaw,
-                box_half_xy,
-                standoff=standoff,
-                inflate_radius=inf_r,
-            )
+            if goal_xy_override is not None:
+                goal_xy = np.asarray(goal_xy_override, dtype=np.float64).reshape(2)
+                goal_yaw = float(start_yaw if goal_yaw_override is None else goal_yaw_override)
+            else:
+                goal_xy, goal_yaw = choose_preplace_pose(
+                    scene,
+                    start_xy,
+                    goal_obj_xy,
+                    local_box_xy,
+                    local_box_yaw,
+                    box_half_xy,
+                    standoff=standoff,
+                    inflate_radius=inf_r,
+                )
             pf = PotentialField2D(scene, goal_xy, start_xy=start_xy, inflate_radius=inf_r)
             ok, xy_seq, yaw_seq, diag = _rollout_once(
                 pf,
@@ -683,6 +851,7 @@ def plan_carry_se2_path(
                 k_tau=k_tau,
                 min_box_clearance=min_box_clearance,
                 min_body_clearance=min_body_clearance,
+                carry_box_bottom_z=carry_box_bottom_z,
             )
             diag["attempt"] = attempt_idx + 1
             diag["inflate_radius_m"] = inf_r

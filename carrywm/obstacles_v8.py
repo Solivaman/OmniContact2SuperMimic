@@ -1,11 +1,13 @@
 """Obstacle representations, exact 2D clearances, CAT asset reuse, and MuJoCo injection for V8."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import tempfile
 import xml.etree.ElementTree as ET
 
 import mujoco as mj
 import numpy as np
+
+from .sim import apply_solid_tables_xml
 
 
 DEFAULT_PELVIS_INIT_Z = 0.778
@@ -33,8 +35,29 @@ class CylinderObstacle:
 
 
 @dataclass(frozen=True)
+class HurdleObstacle:
+    """Static low ground obstacle (CAT horizontal Y-cylinder hurdle or floor box bar) to step over."""
+
+    center: tuple[float, float, float]
+    shape: str  # "cylinder_y" or "box"
+    radius_or_hx: float
+    half_y: float
+    half_z: float
+    name: str = "cat_hurdle"
+    rgba: tuple[float, float, float, float] = (0.78, 0.42, 0.18, 0.95)
+
+    @property
+    def x_span(self) -> tuple[float, float]:
+        return (self.center[0] - self.radius_or_hx, self.center[0] + self.radius_or_hx)
+
+    @property
+    def z_top(self) -> float:
+        return self.center[2] + self.half_z
+
+
+@dataclass(frozen=True)
 class ObstacleScene:
-    """Collection of static obstacles with 2D planning grid metadata."""
+    """Collection of static obstacles with 2D/3D planning grid metadata."""
 
     name: str
     boxes: tuple[BoxObstacle, ...]
@@ -43,6 +66,8 @@ class ObstacleScene:
     grid_size_xy: tuple[float, float]
     voxel: float = 0.04
     source: str = "analytic"
+    hurdles: tuple[HurdleObstacle, ...] = ()
+    tables: tuple[BoxObstacle, ...] = ()
 
 
 def _aabb_point_sdf_2d(pts_xy: np.ndarray, center_xy: np.ndarray, half_xy: np.ndarray) -> np.ndarray:
@@ -52,7 +77,12 @@ def _aabb_point_sdf_2d(pts_xy: np.ndarray, center_xy: np.ndarray, half_xy: np.nd
     return outside + inside
 
 
-def exact_point_sdf_2d(scene: ObstacleScene, pts_xy: np.ndarray) -> np.ndarray:
+def exact_point_sdf_2d(
+    scene: ObstacleScene,
+    pts_xy: np.ndarray,
+    *,
+    include_tables: bool = False,
+) -> np.ndarray:
     """Exact 2D signed distance from pts_xy (..., 2) to all obstacles in scene."""
     pts = np.asarray(pts_xy, dtype=np.float64)
     shape = pts.shape[:-1]
@@ -65,6 +95,34 @@ def exact_point_sdf_2d(scene: ObstacleScene, pts_xy: np.ndarray) -> np.ndarray:
     for cyl in scene.cylinders:
         c = np.asarray(cyl.center[:2], dtype=np.float64)
         d = np.linalg.norm(flat - c, axis=-1) - float(cyl.radius)
+        sdf = np.minimum(sdf, d)
+    if include_tables:
+        for tbl in scene.tables:
+            c = np.asarray(tbl.center[:2], dtype=np.float64)
+            h = np.asarray(tbl.half[:2], dtype=np.float64)
+            sdf = np.minimum(sdf, _aabb_point_sdf_2d(flat, c, h))
+    return sdf.reshape(shape)
+
+
+def exact_hurdle_sdf_3d(hurdles: tuple[HurdleObstacle, ...], pts_xyz: np.ndarray) -> np.ndarray:
+    """Exact 3D signed distance from pts_xyz (..., 3) to all low HurdleObstacles."""
+    pts = np.asarray(pts_xyz, dtype=np.float64)
+    shape = pts.shape[:-1]
+    flat = pts.reshape(-1, 3)
+    sdf = np.full(len(flat), np.inf, dtype=np.float64)
+    for h in hurdles:
+        if h.shape == "cylinder_y":
+            d_xz = np.hypot(flat[:, 0] - h.center[0], flat[:, 2] - h.center[2]) - float(h.radius_or_hx)
+            d_y = np.abs(flat[:, 1] - h.center[1]) - float(h.half_y)
+            outside = np.hypot(np.maximum(d_xz, 0.0), np.maximum(d_y, 0.0))
+            inside = np.minimum(np.maximum(d_xz, d_y), 0.0)
+            d = outside + inside
+        elif h.shape == "box":
+            half = np.array([h.radius_or_hx, h.half_y, h.half_z], dtype=np.float64)
+            delta = np.abs(flat - np.asarray(h.center, dtype=np.float64)) - half
+            d = np.linalg.norm(np.maximum(delta, 0.0), axis=-1) + np.minimum(np.max(delta, axis=-1), 0.0)
+        else:
+            raise ValueError(f"Unknown HurdleObstacle shape {h.shape!r}")
         sdf = np.minimum(sdf, d)
     return sdf.reshape(shape)
 
@@ -119,6 +177,9 @@ def exact_obb_clearance_2d(
     center_xy: np.ndarray,
     yaw: float,
     half_xy: np.ndarray,
+    *,
+    include_tables: bool = False,
+    box_bottom_z: float | None = None,
 ) -> float:
     """Exact 2D signed separation between a rotated rectangle (box footprint) and scene obstacles."""
     c = np.asarray(center_xy, dtype=np.float64).reshape(2)
@@ -140,6 +201,18 @@ def exact_obb_clearance_2d(
         d = float(_aabb_point_sdf_2d(local_c, np.zeros(2), h)) - float(cyl.radius)
         if d < best:
             best = d
+    if include_tables:
+        for tbl in scene.tables:
+            tbl_top = float(tbl.center[2] + tbl.half[2])
+            if box_bottom_z is not None and float(box_bottom_z) > tbl_top + 0.05:
+                continue
+            d = _obb_vs_aabb_sdf_2d(
+                c, rot, h,
+                np.asarray(tbl.center[:2], dtype=np.float64),
+                np.asarray(tbl.half[:2], dtype=np.float64),
+            )
+            if d < best:
+                best = d
     return float(best)
 
 
@@ -159,12 +232,14 @@ def rasterize_2d(
     *,
     z_min: float = 0.05,
     z_max: float = 1.60,
+    include_tables: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Rasterize scene obstacles overlapping [z_min, z_max] onto a 2D boolean grid (Nx, Ny)."""
     xv, yv = grid_axes_2d(scene)
     xx, yy = np.meshgrid(xv, yv, indexing="ij")
     occ = np.zeros(xx.shape, dtype=bool)
-    for box in scene.boxes:
+    boxes_iter = scene.boxes + scene.tables if include_tables else scene.boxes
+    for box in boxes_iter:
         bz_lo, bz_hi = box.center[2] - box.half[2], box.center[2] + box.half[2]
         if bz_hi < z_min or bz_lo > z_max:
             continue
@@ -178,6 +253,46 @@ def rasterize_2d(
             continue
         occ |= ((xx - cyl.center[0]) ** 2 + (yy - cyl.center[1]) ** 2) <= (cyl.radius ** 2)
     return xv, yv, occ
+
+
+def add_solid_tables_to_scene(
+    ep: dict,
+    scene: ObstacleScene,
+    *,
+    half_xy: tuple[float, float] = (0.20, 0.20),
+) -> ObstacleScene:
+    """Attach solid pickup/place pedestals (z=0..top) to scene and expand grid if needed."""
+    hx, hy = float(half_xy[0]), float(half_xy[1])
+    t1_p = ep["table1_pos"]
+    t2_p = ep["table2_pos"]
+    t1_top = float(t1_p[2]) + 0.01
+    t2_top = float(t2_p[2]) + 0.01
+    t1 = BoxObstacle(
+        center=(float(t1_p[0]), float(t1_p[1]), 0.5 * t1_top),
+        half=(hx, hy, 0.5 * t1_top),
+        name="solid_table1",
+        rgba=(0.7, 0.0, 0.0, 1.0),
+    )
+    t2 = BoxObstacle(
+        center=(float(t2_p[0]), float(t2_p[1]), 0.5 * t2_top),
+        half=(hx, hy, 0.5 * t2_top),
+        name="solid_table2",
+        rgba=(0.0, 0.7, 0.0, 1.0),
+    )
+    ox, oy = scene.grid_origin_xy
+    lx, ly = scene.grid_size_xy
+    margin = 1.20
+    rx0, ry0 = float(ep["root_pos"][0]), float(ep["root_pos"][1])
+    min_x = min(ox, t1.center[0] - hx - margin, t2.center[0] - hx - margin, rx0 - margin)
+    min_y = min(oy, t1.center[1] - hy - margin, t2.center[1] - hy - margin, ry0 - margin)
+    max_x = max(ox + lx, t1.center[0] + hx + margin, t2.center[0] + hx + margin, rx0 + margin)
+    max_y = max(oy + ly, t1.center[1] + hy + margin, t2.center[1] + hy + margin, ry0 + margin)
+    return replace(
+        scene,
+        tables=(t1, t2),
+        grid_origin_xy=(min_x, min_y),
+        grid_size_xy=(max_x - min_x, max_y - min_y),
+    )
 
 
 def _merge_mask_to_boxes(
@@ -306,7 +421,7 @@ def make_table_corner_episode(
     obs_len_x: float = 1.15,
     obs_len_y: float = 1.25,
     goal_offset: tuple[float, float] = (2.35, -1.25),
-    obs_h: float = 1.15,
+    obs_h: float = 0.65,
     z1: float | None = None,
     z2: float | None = None,
     mirror_y: bool = False,
@@ -357,7 +472,7 @@ def make_cat_side4_episode(
     pillar_r: float = 0.24,
     goal_x: float = 2.85,
     goal_y: float = 0.0,
-    obs_h: float = 1.35,
+    obs_h: float = 0.65,
     z1: float | None = None,
     z2: float | None = None,
 ) -> tuple[dict, ObstacleScene]:
@@ -400,7 +515,7 @@ def make_cat_side2_episode(
     wall1_x: float = 1.00,
     wall2_x: float = 2.25,
     overlap_y: float = 0.08,
-    obs_h: float = 1.15,
+    obs_h: float = 0.65,
     goal_x: float = 3.45,
     goal_y: float = 0.0,
     z1: float | None = None,
@@ -457,7 +572,7 @@ def make_cat_randobs_episode(
     *,
     seed: int = 0,
     difficulty: float = 0.5,
-    obs_h: float = 1.15,
+    obs_h: float = 0.65,
     goal_x: float = 3.20,
     z1: float | None = None,
     z2: float | None = None,
@@ -537,12 +652,234 @@ def make_cat_randobs_episode(
     return ep, scene
 
 
+def make_cat_hurdle_episode(
+    ep_id: int,
+    half: np.ndarray,
+    *,
+    variant: str = "hurdle1",
+    hurdle_x: float = 1.20,
+    goal_x: float = 2.60,
+    goal_y: float = 0.0,
+    z1: float | None = None,
+    z2: float | None = None,
+) -> tuple[dict, ObstacleScene]:
+    """CAT typical/random ground hurdle obstacle directly across the straight carry path."""
+    if variant == "hurdle0":
+        hurdle = HurdleObstacle(
+            center=(hurdle_x, 0.0, 0.00), shape="cylinder_y", radius_or_hx=0.08, half_y=1.0, half_z=0.08, name="cat_hurdle0"
+        )
+    elif variant == "hurdle1":
+        hurdle = HurdleObstacle(
+            center=(hurdle_x, 0.0, 0.05), shape="cylinder_y", radius_or_hx=0.08, half_y=1.0, half_z=0.08, name="cat_hurdle1"
+        )
+    elif variant == "hurdle2":
+        hurdle = HurdleObstacle(
+            center=(hurdle_x, 0.0, 0.08), shape="cylinder_y", radius_or_hx=0.10, half_y=1.0, half_z=0.10, name="cat_hurdle2"
+        )
+    elif variant == "floor_bar":
+        hurdle = HurdleObstacle(
+            center=(hurdle_x, 0.0, 0.07), shape="box", radius_or_hx=0.08, half_y=1.0, half_z=0.07, name="cat_floor_bar"
+        )
+    else:
+        raise ValueError(f"Unknown CAT hurdle variant {variant!r}")
+
+    ep = _base_episode(
+        ep_id,
+        f"cat_{variant}_{ep_id:03d}",
+        half,
+        root_xy=(-0.75, 0.0),
+        init_xy=(0.0, 0.0),
+        goal_xy=(goal_x, goal_y),
+        z1=z1,
+        z2=z2,
+    )
+    ep["scene_type"] = f"cat_{variant}"
+    scene = ObstacleScene(
+        name=f"cat_{variant}",
+        boxes=(),
+        cylinders=(),
+        hurdles=(hurdle,),
+        grid_origin_xy=(-1.60, -1.60),
+        grid_size_xy=(max(4.80, goal_x + 2.40), 3.20),
+        voxel=0.04,
+        source=f"cat_{variant}",
+    )
+    return ep, scene
+
+
+def make_cat_side_hurdle_episode(
+    ep_id: int,
+    half: np.ndarray,
+    *,
+    variant: str = "hurdle1",
+    gap_width: float | None = None,
+    hurdle_x: float = 1.25,
+    goal_x: float = 2.65,
+    obs_h: float = 0.65,
+    z1: float | None = None,
+    z2: float | None = None,
+) -> tuple[dict, ObstacleScene]:
+    """CAT side-hurdle doorway: lateral walls prevent detouring, forcing step-over through gap."""
+    ep, base_scene = make_cat_hurdle_episode(
+        ep_id, half, variant=variant, hurdle_x=hurdle_x, goal_x=goal_x, goal_y=0.0, z1=z1, z2=z2
+    )
+    half_arr = np.asarray(half, dtype=np.float64).reshape(3)
+    gw = max(1.05, 2.0 * float(max(half_arr[0], half_arr[1])) + 0.56) if gap_width is None else float(gap_width)
+    wall_y0 = 0.5 * gw
+    wall_y1 = 1.65
+    wall_half_y = 0.5 * (wall_y1 - wall_y0)
+    wall_cy = 0.5 * (wall_y0 + wall_y1)
+    obs_h = float(obs_h)
+    w_left = BoxObstacle(
+        center=(hurdle_x, wall_cy, 0.5 * obs_h),
+        half=(0.10, wall_half_y, 0.5 * obs_h),
+        name="cat_side_hurdle_wall_l",
+        rgba=(0.42, 0.45, 0.65, 0.92),
+    )
+    w_right = BoxObstacle(
+        center=(hurdle_x, -wall_cy, 0.5 * obs_h),
+        half=(0.10, wall_half_y, 0.5 * obs_h),
+        name="cat_side_hurdle_wall_r",
+        rgba=(0.42, 0.45, 0.65, 0.92),
+    )
+    h0 = base_scene.hurdles[0]
+    hurdle = HurdleObstacle(
+        center=h0.center,
+        shape=h0.shape,
+        radius_or_hx=h0.radius_or_hx,
+        half_y=0.5 * gw + 0.08,
+        half_z=h0.half_z,
+        name=f"side_{h0.name}",
+    )
+    ep["label"] = f"cat_side_hurdle_{ep_id:03d}"
+    ep["scene_type"] = "cat_side_hurdle"
+    scene = ObstacleScene(
+        name="cat_side_hurdle",
+        boxes=(w_left, w_right),
+        cylinders=(),
+        hurdles=(hurdle,),
+        grid_origin_xy=(-1.60, -2.00),
+        grid_size_xy=(max(4.80, goal_x + 2.40), 4.00),
+        voxel=0.04,
+        source=f"cat_side_{variant}",
+    )
+    return ep, scene
+
+
+def make_s_curve_obstacles_episode(
+    ep_id: int,
+    half: np.ndarray,
+    *,
+    wall1_x: float = 1.25,
+    wall2_x: float = 2.55,
+    overlap_y: float = 0.06,
+    pillar_x: float = 1.90,
+    pillar_y: float = 0.42,
+    pillar_r: float = 0.18,
+    obs_h: float = 0.65,
+    goal_x: float = 3.85,
+    goal_y: float = 0.0,
+    z1: float | None = None,
+    z2: float | None = None,
+    mirror_y: bool = False,
+    solid_tables: bool = True,
+) -> tuple[dict, ObstacleScene]:
+    """Half-G1-height (0.65 m) S-curve baffles fused with an in-corridor cylinder obstacle."""
+    ep, base_scene = make_cat_side2_episode(
+        ep_id,
+        half,
+        wall1_x=wall1_x,
+        wall2_x=wall2_x,
+        overlap_y=overlap_y,
+        obs_h=obs_h,
+        goal_x=goal_x,
+        goal_y=goal_y,
+        z1=z1,
+        z2=z2,
+        mirror_y=mirror_y,
+    )
+    py = -float(pillar_y) if mirror_y else float(pillar_y)
+    cyl = CylinderObstacle(
+        center=(float(pillar_x), py, 0.5 * float(obs_h)),
+        radius=float(pillar_r),
+        half_height=0.5 * float(obs_h),
+        name="s_curve_mid_pillar",
+        rgba=(0.30, 0.52, 0.68, 0.92),
+    )
+    ep["label"] = f"s_curve_obs_{ep_id:03d}"
+    ep["scene_type"] = "s_curve_obs"
+    scene = replace(
+        base_scene,
+        name="s_curve_obs",
+        cylinders=(cyl,),
+        source="s_curve_obs",
+    )
+    if solid_tables:
+        scene = add_solid_tables_to_scene(ep, scene)
+    return ep, scene
+
+
+def make_s_curve_stepover_combo_episode(
+    ep_id: int,
+    half: np.ndarray,
+    *,
+    wall1_x: float = 1.15,
+    wall2_x: float = 2.35,
+    overlap_y: float = 0.06,
+    hurdle_x: float = 3.35,
+    hurdle_variant: str = "hurdle1",
+    obs_h: float = 0.65,
+    goal_x: float = 4.65,
+    goal_y: float = 0.0,
+    z1: float | None = None,
+    z2: float | None = None,
+    mirror_y: bool = False,
+    solid_tables: bool = True,
+) -> tuple[dict, ObstacleScene]:
+    """Fused episode: half-G1-height S-curve detour followed by a CAT low ground hurdle step-over."""
+    ep, side_scene = make_cat_side2_episode(
+        ep_id,
+        half,
+        wall1_x=wall1_x,
+        wall2_x=wall2_x,
+        overlap_y=overlap_y,
+        obs_h=obs_h,
+        goal_x=goal_x,
+        goal_y=goal_y,
+        z1=z1,
+        z2=z2,
+        mirror_y=mirror_y,
+    )
+    _, h_scene = make_cat_hurdle_episode(
+        ep_id,
+        half,
+        variant=hurdle_variant,
+        hurdle_x=hurdle_x,
+        goal_x=goal_x,
+        goal_y=goal_y,
+        z1=z1,
+        z2=z2,
+    )
+    ep["label"] = f"s_curve_stepover_{ep_id:03d}"
+    ep["scene_type"] = "s_curve_stepover"
+    scene = replace(
+        side_scene,
+        name="s_curve_stepover",
+        hurdles=h_scene.hurdles,
+        source=f"s_curve_{hurdle_variant}",
+    )
+    if solid_tables:
+        scene = add_solid_tables_to_scene(ep, scene)
+    return ep, scene
+
+
 def compile_scene_with_obstacles(
     sim_root: Path,
     half: tuple[float, float, float] | np.ndarray,
     obstacle_scene: ObstacleScene | None,
     *,
     headless: bool = True,
+    solid_tables: bool = False,
 ) -> tuple[mj.MjModel, tuple[int, ...]]:
     """Compile the official G1 carry-box MuJoCo model with static colliding obstacles."""
     root = Path(sim_root).resolve()
@@ -554,6 +891,8 @@ def compile_scene_with_obstacles(
         elem = xml.find(f".//geom[@name='{name}']")
         if elem is not None:
             elem.set("size", size_str)
+    if solid_tables:
+        apply_solid_tables_xml(xml)
 
     world = xml.find("worldbody")
     if headless:
@@ -571,7 +910,8 @@ def compile_scene_with_obstacles(
     inertial.set("diaginertia", " ".join(str(float(v)) for v in inertia))
 
     obs_names: list[str] = []
-    if obstacle_scene is not None and (obstacle_scene.boxes or obstacle_scene.cylinders):
+    has_any = bool(obstacle_scene is not None and (obstacle_scene.boxes or obstacle_scene.cylinders or obstacle_scene.hurdles))
+    if has_any:
         obs_body = ET.SubElement(world, "body", {"name": "v8_obstacles", "pos": "0 0 0"})
         for idx, box in enumerate(obstacle_scene.boxes):
             gname = f"v8_obs_{len(obs_names)}"
@@ -608,6 +948,27 @@ def compile_scene_with_obstacles(
                     "friction": "0.8 0.01 0.001",
                 },
             )
+        for idx, h in enumerate(obstacle_scene.hurdles):
+            gname = f"v8_hurdle_{idx}"
+            obs_names.append(gname)
+            attrs = {
+                "name": gname,
+                "pos": " ".join(f"{float(v):.6f}" for v in h.center),
+                "rgba": " ".join(f"{float(v):.3f}" for v in h.rgba),
+                "contype": "1",
+                "conaffinity": "5",
+                "friction": "0.8 0.01 0.001",
+            }
+            if h.shape == "cylinder_y":
+                attrs["type"] = "cylinder"
+                attrs["quat"] = "0.70710678 0.70710678 0 0"
+                attrs["size"] = f"{float(h.radius_or_hx):.6f} {float(h.half_y):.6f}"
+            elif h.shape == "box":
+                attrs["type"] = "box"
+                attrs["size"] = f"{float(h.radius_or_hx):.6f} {float(h.half_y):.6f} {float(h.half_z):.6f}"
+            else:
+                raise ValueError(f"Unknown HurdleObstacle shape {h.shape!r}")
+            ET.SubElement(obs_body, "geom", attrs)
 
     with tempfile.TemporaryDirectory(prefix="carry-v8-scene-") as tmp:
         work = Path(tmp)

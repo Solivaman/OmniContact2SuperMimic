@@ -108,6 +108,8 @@ def configure(parser):
     parser.add_argument('--box-friction-range', type=float, nargs=2, default=None,
                         metavar=('MIN', 'MAX'),
                         help='Uniform training range for box slide friction (sets box geom priority=1 when active)')
+    parser.add_argument('--init-weights', type=Path, default=None,
+                        help='Initialize model weights (WM/actor/critic + normalizers) from a checkpoint without resuming optimizers/replay/iteration counter')
     parser.set_defaults(batch_size=ACTOR_BATCH, actor_microbatch=ACTOR_BATCH,
                         checkpoint_encoder=False, critic_chunk=16384,
                         warmup_steps=NUM_ENVS * base.WM_STEPS,
@@ -130,6 +132,8 @@ def args_from_cli(argv=None, *, configure_parser=configure, world_count=NUM_ENVS
         raise ValueError('full-save-every must be positive')
     if args.capacity // args.num_envs < base.WM_STEPS or torch.device(args.device).type != 'cuda':
         raise ValueError('The vector trainer requires CUDA and room for at least eight transitions per world')
+    if getattr(args, 'resume', None) is not None and getattr(args, 'init_weights', None) is not None:
+        raise ValueError('--resume and --init-weights are mutually exclusive')
     from .sim import validate_box_dr
     m_range, f_range = validate_box_dr(args.box_mass_scale_range, args.box_friction_range)
     args.box_mass_scale_range, args.box_friction_range = m_range, f_range
@@ -175,10 +179,13 @@ def check_resume(ck, args, version):
             raise ValueError(f'--resume requires the saved {key} value')
     if ck['config'].get('lr_cosine_iters', None) != getattr(args, 'lr_cosine_iters', None):
         raise ValueError('--resume requires the saved lr_cosine_iters value')
+    if bool(ck['config'].get('solid_tables', False)) != bool(getattr(args, 'solid_tables', False)):
+        raise ValueError('--resume requires the saved solid_tables value')
     for key, default in (('optimizer', 'adam'), ('reset_sampling', 'failure')):
         if ck['config'].get(key, default) != getattr(args, key, default):
             raise ValueError(f'--resume requires the saved {key} value')
-    for key, default in (('muon_weight_decay', 0.1), ('actor_beta2', 0.999), ('actor_grad_clip_value', 0.0)):
+    for key, default in (('muon_weight_decay', 0.1), ('actor_beta2', 0.999), ('actor_grad_clip_value', 0.0),
+                         ('ankle_pos_weight', 0.0), ('swing_z_penalty_weight', 0.0), ('swing_z_term_m', 0.0)):
         saved = float(ck['config'].get(key, default))
         current = float(getattr(args, key, default))
         if not math.isclose(saved, current, rel_tol=1e-9, abs_tol=1e-12):
@@ -277,6 +284,13 @@ def _run(args, version, learner_type):
             stage_state = ck['stage_sampler']
         del ck
     else:
+        if getattr(args, 'init_weights', None) is not None:
+            ck = torch.load(args.init_weights, map_location='cpu', weights_only=False, mmap=True)
+            if len(ck.get('models', ())) != len(net.models):
+                raise ValueError(f"--init-weights expected {len(net.models)} model states, got {len(ck.get('models', ()))}")
+            for model, state in zip(net.models, ck['models']):
+                model.load_state_dict(state)
+            del ck
         replay = VectorReplay(args.capacity, args.seed, args.num_envs, device=device, **clip_options)
 
     # Recreate physical environments on restart. A fresh segment in every world
@@ -321,6 +335,8 @@ def _run(args, version, learner_type):
         cfgen_pool=cfgen_pool,
         box_mass_scale_range=getattr(args, 'box_mass_scale_range', (1.0, 1.0)),
         box_friction_range=getattr(args, 'box_friction_range', None),
+        swing_z_term_m=float(getattr(args, 'swing_z_term_m', 0.0)),
+        solid_tables=bool(getattr(args, 'solid_tables', False)),
         **env_kwargs,
     )
     if stage_state is not None:
@@ -419,7 +435,9 @@ def _run(args, version, learner_type):
                    reason='new_physical_episodes_after_resume', episode_teacher_frac=resume_teacher)
         else:
             init_teacher = teacher_init if first <= teacher_decay else 0.0
-            warmup(args.warmup_steps, update_normalizers=True, reason='initial_replay',
+            init_from_weights = getattr(args, 'init_weights', None) is not None
+            warmup(args.warmup_steps, update_normalizers=(not init_from_weights),
+                   reason=('initial_replay_from_init_weights' if init_from_weights else 'initial_replay'),
                    episode_teacher_frac=init_teacher)
 
         torch.cuda.reset_peak_memory_stats(device)

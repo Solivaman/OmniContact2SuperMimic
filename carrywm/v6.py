@@ -25,10 +25,10 @@ def v6_tracking_weights(balance_weight=BALANCE_REWARD_WEIGHT):
     return weights
 
 
-def v6_value_max(balance_weight=BALANCE_REWARD_WEIGHT):
+def v6_value_max(balance_weight=BALANCE_REWARD_WEIGHT, extra_weight=0.0):
     """Upper bound on discounted infinite-horizon tracking return for V6 rewards."""
     weights = v6_tracking_weights(balance_weight)
-    return DT * sum(weights.values()) / (1.0 - GAMMA)
+    return DT * (sum(weights.values()) + float(extra_weight)) / (1.0 - GAMMA)
 
 
 def teacher_schedule(iteration, init_value, decay_iters):
