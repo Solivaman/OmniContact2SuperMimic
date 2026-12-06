@@ -244,7 +244,7 @@ def _stage_labels(frames):
     """Label individual pickups, including motions that revisit a table or loop."""
     size = len(frames)
     labels = np.zeros(size, dtype=np.int8)
-    held = (frames[:, 37:39] > .5).all(axis=1)
+    held = (frames[:, 37:39] > .5).any(axis=1)
     both = np.flatnonzero(held)
     if not len(both):
         return labels, size - 1
@@ -257,10 +257,13 @@ def _stage_labels(frames):
         first, end = int(segment[0]), int(segment[-1]) + 1
         labels[max(previous_end, first - 25):first] = 1
         labels[first:end] = 2
-        high = max(float(z[first]) + .025, float(np.quantile(z[segment], .85)) - .025)
-        top = segment[z[segment] >= high]
-        if len(top):
-            labels[int(top[0]):end] = 3
+        if first == 0 and (frames[0, 37:39] > .5).any():
+            labels[first:end] = 3
+        else:
+            high = max(float(z[first]) + .025, float(np.quantile(z[segment], .85)) - .025)
+            top = segment[z[segment] >= high]
+            if len(top):
+                labels[int(top[0]):end] = 3
         # A loop may pass the drop-off several times. Use its *last* arrival.
         away = np.linalg.norm(box_xy[first:end] - box_xy[end - 1], axis=1) > .20
         outside = np.flatnonzero(away)
@@ -289,9 +292,8 @@ def _clip_box_metadata(frames, half, table_positions, table_half_sizes):
         supported |= overlap & (abs(gap) <= .012)
         penetrates |= overlap & above_slab & (gap < -.012)
         on_support |= overlap & (bottom <= pos[2] + size[2] + .005)
-    two_hands = (frames[:, 37:39] > .5).all(axis=1)
+    two_hands = (frames[:, 37:39] > .5).any(axis=1)
     starts_holding = two_hands & ~on_support
-    starts_holding[0] = False
     return ~penetrates & (supported | two_hands), starts_holding, float(extent[-1, 2])
 
 

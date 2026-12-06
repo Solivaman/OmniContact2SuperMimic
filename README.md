@@ -1,17 +1,25 @@
-# OmniContact2SuperMimic V8 · 搬箱绕障与低栏跨越
+# OmniContact2SuperMimic · carry-v8.4
 
-V8 面向 Unitree G1 的三类搬箱场景：平地绕障、低栏跨越和实体台面取放。它沿用 V7.3 Ultra 的全身跟踪策略与世界模型训练，把障碍物的已知几何交给 CF-Gen 生成参考，再用 CF-Track 执行。[V7.3 Ultra 架构及原始实验](docs/omnicontact-to-v7.3-ultra.md)
+**`carry-v8.4`** 面向 Unitree G1 的复杂室内多尺寸箱体（`≤ 40 cm`）全身搬运、自主绕障与跨越地面杂物任务：沿用 V7.3 Ultra 的世界模型（8 步预测监督 + 32 步想象优化）与全身跟踪策略，结合 **CF-Gen v8** 在上游自动完成「空手远距绕障走位 → 实体桌面平滑抓取 → 跨过多道墙到墙封死地面杂物 → 避障放置并站稳保持」的全身参考规划。[V7.3 Ultra 架构及原始实验](docs/omnicontact-to-v7.3-ultra.md)
 
-平地绕障的最好记录是 **31/32 局无碰撞搬运成功**。已完成的跨栏物理评测中，10k 微调策略 **3/20 局搬运到位、0/20 局无碰撞成功**，实际抬脚轨迹仍有碰栏。
+![carry-v8.4 MuJoCo 物理仿真演示](docs/media/carry-v8.4-demo.gif)
 
-[训练](#训练) · [默认测试](#默认测试) · [V8 的改动](#v8-的改动) · [实验结果](#实验结果)
+> 上图为真实 MuJoCo 物理引擎下的 `weights_best_val.pt`（`iter 3000`）闭环 rollout（2.5x 倍速）：先后展示客厅双杂物跨越（`34×32×34 cm` 大箱）与工作室连续三道封死杂物门（`32×28×28 cm`），全程包含**远距随机出生 + 入口家具空手绕行 + 多道地面杂物跨障 + 0 碰撞 0 掉箱放置**。
+
+在带真实全场景物理碰撞的 MuJoCo 测试中，`carry-v8.4` 最优权重（`iter 3000`）取得：
+- **48 局未见过封死杂物 + 远距出生 + 开局双点直视测试集（`seed=99501`）**：**`48/48 (100.0%)` 官方搬运成功**、**`46/48 (95.83%)` 严格零碰撞成功**，**`0` 掉箱、`0` 摔倒**，平均终点误差 `0.1147 m`（对比 V3 zero-shot 仅 `14/48 = 29.17%` 官方 / `1/48 = 2.08%` 严格零碰撞）。
+- **96 局低矮隔断室内多尺寸回归测试集（`seed=99301`）**：**`94/96 (97.92%)` 官方与严格零碰撞成功**，全程 **`0` 障碍碰撞、`0` 摔倒**，平均终点误差 `0.1078 m`。
+
+[快速复现](#快速复现) · [核心改动](#核心改动) · [实验结果](#实验结果)
+
+---
 
 ## 快速复现
 
-GPU 训练使用 Linux、Python 3.11 和 NVIDIA CUDA 显卡。正式实验使用 RTX 3090 与 PyTorch 2.7.0 + CUDA 12.8。规划检查和默认评测使用 CPU MuJoCo。
+GPU 训练使用 Linux、Python 3.11、RTX 3090 与 PyTorch 2.7.0 + CUDA 12.8；参考包生成与物理评测使用 CPU MuJoCo。
 
 ```bash
-git clone -b v8-stepover https://github.com/Solivaman/OmniContact2SuperMimic.git
+git clone -b carry-v8.4 https://github.com/Solivaman/OmniContact2SuperMimic.git
 cd OmniContact2SuperMimic
 python3.11 -m venv .venv
 source .venv/bin/activate
@@ -25,144 +33,107 @@ git -C ../OmniContact_sim2sim checkout 1cf9ddd4067cbe5710b1f475e96f9c69f88055e2
 export SIM_ROOT="$(cd ../OmniContact_sim2sim && pwd)"
 export MOTION_DIR="$PWD/assets/data/box/case1_carry"
 export PACK_DIR="$PWD/data_packs"
-export MIXED_RUN="$PWD/runs/v8-mixed-20cm"
-export SOLID_RUN="$PWD/runs/v8-solidtable-20cm"
+export RUN_DIR="$PWD/runs/carry-v8.4"
 ```
 
-`MOTION_DIR` 指向官方 `case1_carry` 数据目录。若只做 CPU 规划或评测，可从 PyPI 安装 `torch==2.7.0 numpy scipy pyyaml onnxruntime mujoco==3.10.0`。代码、权重接口和训练命令在本仓库，Ultra 初始权重以及各次 V8 训练检查点需要单独准备。[官方资产下载](https://github.com/Ingrid789/OmniContact#-data-preparation) · [Ultra 预训练](https://github.com/Solivaman/OmniContact2SuperMimic/tree/v7.3-ultra#从零训练-ultra)
+### 1. 生成 V4 参考训练包与验证包
 
-### 训练
-
-**1. 生成混合参考和固定验证包。** 箱子统一为 20 cm 立方体。普通混合训练包包含 400 条跨栏、320 条绕行、80 条直线参考。实体台面训练包包含 280 条跨栏、240 条绕行、200 条组合场景和 80 条直线参考。两个阶段各有 80 条独立验证参考。[参考包生成脚本](scripts/generate_v8_stepover_20cm_pack.py)
+混合比例为 **60% 封死杂物 + 远距出生复杂房间（6 类） / 30% 低墙室内多尺寸场景（10 类） / 10% 跨栏与直线锚点（2 类）**，箱体各边长随机采样 `≤ 40 cm`。参考生成器会自动过滤并确保足-杂物净空 `>= 0.045 m`、腿-箱净空 `>= 0.020 m`、箱-障净空 `>= 0.040 m` 以及实体桌无过度穿透。[V4 打包脚本](scripts/generate_v8_v4_clutter_pack.py)
 
 ```bash
-python -m scripts.generate_v8_stepover_20cm_pack \
-  --sim-root "$SIM_ROOT" --mode train --seed 85001 --workers 12 \
-  --output "$PACK_DIR/v8_mixed_train.npz"
-python -m scripts.generate_v8_stepover_20cm_pack \
-  --sim-root "$SIM_ROOT" --mode val --seed 85002 --workers 12 \
-  --output "$PACK_DIR/v8_mixed_val.npz"
+PYTHONPATH="$PWD:$SIM_ROOT" python scripts/generate_v8_v4_clutter_pack.py \
+  --sim-root "$SIM_ROOT" --mode train --seed 94001 --workers 12 \
+  --solid-tables --output "$PACK_DIR/v8_v4_clutter_train_800.npz"
 
-python -m scripts.generate_v8_stepover_20cm_pack \
-  --sim-root "$SIM_ROOT" --mode train --solid-tables --seed 86001 --workers 12 \
-  --output "$PACK_DIR/v8_solid_train.npz"
-python -m scripts.generate_v8_stepover_20cm_pack \
-  --sim-root "$SIM_ROOT" --mode val --solid-tables --seed 86002 --workers 12 \
-  --output "$PACK_DIR/v8_solid_val.npz"
+PYTHONPATH="$PWD:$SIM_ROOT" python scripts/generate_v8_v4_clutter_pack.py \
+  --sim-root "$SIM_ROOT" --mode val --seed 94002 --workers 12 \
+  --solid-tables --output "$PACK_DIR/v8_v4_clutter_val_80.npz"
 ```
 
-**2. 从 Ultra 权重微调普通混合场景。** 正式训练读取的是 Ultra 30k 运行中的轻量 `weights.pt`。设置 `ULTRA_WEIGHTS` 为已有的兼容 Ultra 权重路径。`--init-weights` 加载 WM、actor、critic 及其归一化状态，同时重新初始化优化器和回放，从新一轮训练开始。两阶段均使用 2048 个 Warp 环境、100% 生成参考和 seed 42。[训练入口](carrywm/train_v7.py) · [初始化与采集](carrywm/train_v4.py)
+### 2. 5000 步微调训练
+
+以 V3 最优权重作为 `INIT_WEIGHTS`，启用实体台面物理碰撞（`--solid-tables`）、稳态放箱保持（`--place-hold-steps 100`）、高抬脚跟踪与单边惩罚（`--swing-z-penalty-weight 4.0 --swing-z-term-m 0.14`），并开启每 1000 步归档与验证最优权重保存（`--archive-weights-every 1000`）。[训练入口](carrywm/train_v7.py)
 
 ```bash
 python -u -m carrywm.train_v7 \
-  --ultra --device cuda:0 --precision bf16 \
+  --ultra --solid-tables --place-hold-steps 100 \
   --sim-root "$SIM_ROOT" --motion-dir "$MOTION_DIR" --motion-split all \
-  --cfgen-train-pack "$PACK_DIR/v8_mixed_train.npz" \
-  --val-pack "$PACK_DIR/v8_mixed_val.npz" --cfgen-ratio 1.0 \
-  --init-weights "${ULTRA_WEIGHTS:?Set ULTRA_WEIGHTS to an Ultra checkpoint}" \
-  --output-dir "$MIXED_RUN" --iterations 20000 --seed 42 \
-  --lr 1.5e-4 --lr-schedule cosine --lr-cosine-frac 0.8 --lr-final-frac 0.04 \
+  --cfgen-train-pack "$PACK_DIR/v8_v4_clutter_train_800.npz" \
+  --val-pack "$PACK_DIR/v8_v4_clutter_val_80.npz" --cfgen-ratio 1.0 \
+  --init-weights "${INIT_WEIGHTS:?Set INIT_WEIGHTS to V3 weights_best_val.pt}" \
+  --output-dir "$RUN_DIR" --iterations 5000 --seed 42 \
+  --lr 5e-5 --lr-schedule cosine --lr-cosine-frac 0.85 --lr-final-frac 0.05 \
   --ankle-pos-weight 1.0 --swing-z-penalty-weight 4.0 --swing-z-term-m 0.14 \
-  --eval-every 1000 --eval-workers 12 --recovery-workers 12 \
-  --save-every 50 --full-save-every 200
+  --balance-reward-weight 0.5 --action-rate-weight -0.25 --action-l2-weight -0.005 \
+  --eval-every 1000 --eval-episodes 80 --eval-workers 12 --recovery-workers 12 \
+  --save-every 50 --full-save-every 200 --archive-weights-every 1000
 ```
 
-**3. 从普通混合阶段的 6000 轮检查点微调实体台面。** 第一阶段按 20k 配置计算学习率。在第 6000 轮的 `latest.pt` 写完后、被后续检查点替换前，单独归档并设为 `MIXED_6K_WEIGHTS`。正式实验使用的是该节点的轻量权重归档，全量检查点也可用于初始化。[检查点保存与恢复](carrywm/train_v4.py)
+### 3. 全碰撞 MuJoCo 物理评测与单元测试
 
 ```bash
-python -u -m carrywm.train_v7 \
-  --ultra --solid-tables --device cuda:0 --precision bf16 \
-  --sim-root "$SIM_ROOT" --motion-dir "$MOTION_DIR" --motion-split all \
-  --cfgen-train-pack "$PACK_DIR/v8_solid_train.npz" \
-  --val-pack "$PACK_DIR/v8_solid_val.npz" --cfgen-ratio 1.0 \
-  --init-weights "${MIXED_6K_WEIGHTS:?Set MIXED_6K_WEIGHTS to the 6000-step checkpoint}" \
-  --output-dir "$SOLID_RUN" --iterations 10000 --seed 42 \
-  --lr 1e-4 --lr-schedule cosine --lr-cosine-frac 0.85 --lr-final-frac 0.05 \
-  --ankle-pos-weight 1.0 --swing-z-penalty-weight 4.0 --swing-z-term-m 0.14 \
-  --eval-every 1000 --eval-workers 12 --recovery-workers 12 \
-  --save-every 50 --full-save-every 200
+# 48 局封死地面杂物 + 远距出生复杂房间评测
+PYTHONPATH="$PWD:$PWD/scripts/benchmarks:$SIM_ROOT" \
+python scripts/benchmarks/eval_clutter_complex_v8.py \
+  --sim-root "$SIM_ROOT" --checkpoint "$RUN_DIR/weights_best_val.pt" \
+  --seed 99501 --per-terrain 8 --workers 12 \
+  --output-dir results/eval_v4_clutter48
+
+# 96 局室内多尺寸回归评测
+PYTHONPATH="$PWD:$PWD/scripts/benchmarks:$SIM_ROOT" \
+python scripts/benchmarks/eval_indoor_multisize_v8.py \
+  --sim-root "$SIM_ROOT" --checkpoint "$RUN_DIR/weights_best_val.pt" \
+  --seed 99301 --per-terrain 8 --workers 12 \
+  --output-dir results/eval_v4_indoor96
+
+# 规划几何、视线可见性与单步动力学单测
+MUJOCO_GL=egl PYTHONPATH="$PWD:$PWD/scripts/benchmarks:$SIM_ROOT" \
+python -m pytest -v tests/test_v8_clutter_complex.py tests/test_v8_stepover.py tests/test_v8_indoor_multisize.py
 ```
 
-训练输出含 `metrics.jsonl`、轻量 `weights.pt` 和可续训的 `latest.pt`。同一阶段断点续训时，沿用原配置和输出目录，把 `--init-weights` 换成 `--resume "<该阶段输出目录>/latest.pt"`。
+---
 
-### 默认测试
+## 核心改动
 
-**跨栏物理评测。** 设 `CHECKPOINT` 为要评测的权重。固定 seed 42、20 cm 箱、5 类场景各 4 局。两种规划器使用同一个 actor，均在带真实障碍碰撞的 CPU MuJoCo 场景执行。默认套件采用标准取放台，实体取放台的训练内验证由上一节的 `--solid-tables --val-pack` 配置触发。[跨栏评测脚本](scripts/benchmarks/eval_carry_stepover_v8.py)
+| 模块 | `carry-v8.4` 实现要点 | 主要文件 |
+| --- | --- | --- |
+| **墙到墙封死地面杂物** | 设计书堆/鞋履、瑜伽垫背包、玩具箱、工具线缆、行李包裹 5 类真实地面杂物；关口两侧隔墙封死至房间外墙（自动测试验证侧面无绕行缝隙），迫使必须正跨 | [clutter_scenes_v8.py](carrywm/clutter_scenes_v8.py) · [scene_visuals_v8.py](carrywm/scene_visuals_v8.py) |
+| **远距出生与 Phase 11 绕障** | 出生在 `1.65–2.9 m` 远端入口家具后方随机位姿；空手 `pelvis_only` 势场先原位对齐朝向（豁免原地转向误判卡死），再绕过入口障碍走位抓取 | [potential_field_v8.py](carrywm/potential_field_v8.py) · [avoid_cfgen_v8.py](carrywm/avoid_cfgen_v8.py) |
+| **开局双目标视线与低矮化室内** | 内置 `check_initial_visibility` 检验机器人头高 `1.24 m` 处的 `±34°` 前向视场与 3D 视线，所有 6 类杂物房间与 10 类室内场景内部墙体/中岛均限高 `0.45–0.50 m`，开局同时直视 `table1` 与 `table2` | [clutter_scenes_v8.py](carrywm/clutter_scenes_v8.py) · [indoor_scenes_v8.py](carrywm/indoor_scenes_v8.py) |
+| **高宽杂物跨障与腿箱自适应抬升** | 对宽厚/较高杂物采用平台钟形摆动弧（净空 `0.095 m`、34 帧），并按逐帧大腿-箱底间隙循环自适应抬高箱体至 `>= 0.024 m`（平滑至 Substage E），同时保持普通低栏低漂移与低箱腰高水平抓持 IK | [stepover_v8.py](carrywm/stepover_v8.py) · [avoid_cfgen_v8.py](carrywm/avoid_cfgen_v8.py) |
+| **全流程归档与物理评测** | 训练支持 `--archive-weights-every` 归档各千步权重及 `weights_best_val.pt`；评测脚本补齐多杂物逐帧足底净空检查与 `<= 40 cm` 多尺寸支持 | [train.py](carrywm/train.py) · [train_v4.py](carrywm/train_v4.py) · [eval_solidtable_v8_20cm.py](scripts/benchmarks/eval_solidtable_v8_20cm.py) |
 
-```bash
-PYTHONPATH=. python scripts/benchmarks/eval_carry_stepover_v8.py \
-  --sim-root "$SIM_ROOT" --checkpoint "${CHECKPOINT:?Set CHECKPOINT to an Ultra or V8 checkpoint}" \
-  --box-size-cm 20 --seed 42 --per-variant 4 --workers 4 \
-  --output results/stepover-20cm.json
-```
+![carry-v8.4 初始第一人称双目标直视预览](docs/media/carry-v8.4-firstperson-los.png)
 
-**无权重的规划检查。** 以下命令抽取每类一个场景，输出参考足底净空、腿箱净空及抓持可行性。
+> 6 类封死杂物复杂房间在 `t=0` 时刻的机器人第一人称视野：开局即可同时无遮挡看到前景待抓取纸箱（`table1`）与远端目标放箱台（`table2`）。
 
-```bash
-PYTHONPATH=. python scripts/benchmarks/eval_carry_stepover_v8.py \
-  --sim-root "$SIM_ROOT" --box-size-cm 20 --seed 42 --per-variant 1 --workers 1 \
-  --kinematic-only --output results/stepover-kinematic-smoke.json
-```
-
-**平地绕障对照。** 同一 actor 上对照 V7 直线参考、只给骨盆做势场规划和人箱耦合规划。以下命令复现对应的 32 局测试设置。[绕障评测脚本](scripts/benchmarks/eval_carry_avoid_v8.py)
-
-```bash
-PYTHONPATH=. python scripts/benchmarks/eval_carry_avoid_v8.py \
-  --sim-root "$SIM_ROOT" --checkpoint "${CHECKPOINT:?Set CHECKPOINT to the checkpoint to evaluate}" \
-  --seed 42 --per-scene 8 --workers 8 --output results/avoid.json
-```
-
-需要检查动作细节时，可用并排回放渲染参考与策略执行。渲染另需 Pillow 和 ffmpeg，可用 `--policy-label` 指定实际检查点名称。[回放渲染脚本](scripts/benchmarks/render_carry_20cm_zeroshot.py)
-
-## V8 的改动
-
-| 环节 | V8 实现 |
-| --- | --- |
-| 平地绕障 | 场景由箱形障碍、圆柱、低栏和台面组成。二维势场先在膨胀占据栅格上计算到目标的测地距离，再用原始 SDF 给人体采样点和箱体轮廓提供排斥方向。耦合规划同时更新骨盆的位置和朝向以及随抓姿运动的箱体 OBB，检查走廊和转弯净空 |
-| 低栏跨越 | 把可跨过的低栏作为带高度的几何处理。CF-Gen 在搬运段插入移重心抬箱、左脚跨越、双支撑换重、右脚跨越和回到正常搬运姿势。根据 3D SDF 检查足底摆动弧，用逐帧有界 IK 约束支撑脚、摆动脚和双掌抓持，并检查腿与箱子是否太近 |
-| 实体取放台 | 增加从桌面延伸至地面的碰撞几何。规划时分别考虑人体避开台体和抬高后的箱子越过桌面，放置后规划退让。参考包生成会用 MuJoCo 抽帧检查手腕、躯干和腿与台体的过度穿透 |
-| 策略与世界模型 | Actor 输入维持 11 帧、每帧 122 维的全身与箱体参考，解码端使用 10 帧观测。障碍几何由规划器消化进参考。WM 和 actor 的主体结构以及 8 步监督、32 步想象训练沿用 Ultra |
-| 跨栏跟踪 | 混合阶段加入踝部位置跟踪和高抬脚不足的单边惩罚。对于参考踝高超过 0.20 m 的帧，0.14 m 的高度缺口用于 Warp 的硬终止和想象轨迹的软终止归一化。加入踝部正奖励后同步提高 critic 的价值上限 |
-| 训练与评测的几何边界 | 训练包保存轨迹、阶段、合法起点、箱体和台面信息。当前 Warp 训练不会为每个片段注入栏杆或绕行障碍的碰撞体，启用实体台面时会模拟台体碰撞。专项 CPU 评测把栏杆、箱形障碍和圆柱加入物理场景，并直接计数碰撞 |
-
-[障碍几何与碰撞](carrywm/obstacles_v8.py) · [二维势场](carrywm/potential_field_v8.py) · [CF-Gen 流程](carrywm/avoid_cfgen_v8.py) · [跨栏 IK](carrywm/stepover_v8.py) · [奖励](carrywm/model.py) · [软终止](carrywm/v5.py) · [Warp 采集](carrywm/warp_sim.py)
-
-势场与部分障碍场景借鉴 Click-and-Traverse。V8 的耦合规划将箱体尺寸、转弯净空和抓持姿态纳入同一个搬运参考。[Click-and-Traverse](https://github.com/GalaxyGeneralRobotics/Click-and-Traverse)
+---
 
 ## 实验结果
 
-### 平地绕障，32 局物理仿真
+以下所有数字均在带真实墙体、家具、地面杂物及实体桌柱碰撞的 CPU MuJoCo 环境中测得。
 
-同一个 V8 Avoid 14k actor，改变规划器。无碰撞成功要求到达目标、未摔倒，而且机器人与箱子都未碰到场景障碍。终点误差单位为 m。
+### 1. 封死地面杂物 + 远距出生 + 双点直视（48 局，`seed=99501`）
 
-| 参考规划器 | 搬运成功 | 无碰撞成功 | 平均终点箱位误差 |
-| --- | ---: | ---: | ---: |
-| V7 直线 | 21.88% | 15.62% | 1.4044 |
-| V8 仅骨盆势场 | 100.00% | 87.50% | 0.0772 |
-| V8 人箱耦合势场 | 96.88% | 96.88%（31/32） | 0.1337 |
+| 策略权重 | 官方搬运成功率 | 严格零碰撞成功率 | 碰杂物 / 墙 / 家具 / 桌柱 | 掉箱 / 摔倒 | 平均终位误差 |
+| --- | ---: | ---: | :---: | :---: | ---: |
+| V3 Zero-Shot（微调前基线） | 14/48 (29.17%) | 1/48 (2.08%) | — | 前期摔倒 31 局 | — |
+| `carry-v8.4` (`weights_iter5000.pt`) | 46/48 (95.83%) | 41/48 (85.42%) | 3 / 2 / 0 / 0 | 3 / 0 | 0.1272 m |
+| **`carry-v8.4` (`weights_best_val.pt`, iter 3000)** | **48/48 (100.0%)** | **46/48 (95.83%)** | **2 / 0 / 0 / 0** | **0 / 0** | **0.1147 m** |
 
-V8 Avoid 20k 使用耦合规划也得到 31/32 次无碰撞成功。仅骨盆规划达到更多终点，但转弯时更容易让箱体擦到障碍。耦合规划的结果应结合无碰撞成功率解读。
+`weights_best_val.pt`（`iter 3000`）分房间明细：
 
-### 低栏跨越，20 局物理仿真
+| 场景类别 | 官方成功 | 严格零碰撞成功 | 碰撞与掉落 |
+| --- | :---: | :---: | --- |
+| `clutter_living_double_stepover`（客厅双杂物） | 8/8 | **8/8 (100.0%)** | 全零 |
+| `clutter_apartment_two_room`（双室公寓） | 8/8 | **8/8 (100.0%)** | 全零 |
+| `clutter_studio_triple_gauntlet`（工作室三连杂物门） | 8/8 | **8/8 (100.0%)** | 全零 |
+| `clutter_narrow_zigzag_corridor`（Z 字窄廊） | 8/8 | **8/8 (100.0%)** | 全零 |
+| `clutter_kitchen_dining_maze`（餐厨绕障） | 8/8 | **8/8 (100.0%)** | 全零 |
+| `clutter_tall_wide_stress`（超高宽杂物压力） | 8/8 | 6/8 (75.0%) | 轻擦杂物 2 次，0 掉箱 0 摔倒 |
 
-20 cm 立方箱、5 类场景各 4 局。表中均使用 V8 跨栏参考。脚栏碰撞率统计的是出现过机器人碰栏的回合比例。搬运成功要求未摔倒且箱子最终距目标 <0.20 m，无碰撞成功还排除机器人碰栏或碰墙、箱子碰障碍。
+### 2. 低墙室内多尺寸回归评测（96 局，12 类场景各 8 局，`seed=99301`）
 
-| Actor 检查点 | 搬运成功 | 无碰撞成功 | 碰栏率 | 跌倒率 | 平均终点箱位误差 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Ultra 30k 系列零样本（实际 29950 轮） | 0/20 | 0/20 | 100% | 100% | 0.8304 m |
-| V8 跨栏微调 5k | 0/20 | 0/20 | 100% | 90% | 0.7831 m |
-| V8 跨栏微调 10k | 3/20 | 0/20 | 100% | 35% | 0.6474 m |
-
-3 次搬运成功都来自 `cat_hurdle0`（3/4）。同一个 10k actor 使用 V7 平地参考时为 0/20。在另一个 20 局、混合箱尺寸的纯运动学检查中，平均最小参考足底净空从 V7 的 −2.51 cm 提高到 V8 的 **8.06 cm**。物理轨迹仍有碰栏。参考净空和实测执行净空分别由规划轨迹和仿真状态计算。
-
-### 固定参考包验证
-
-这些数字来自训练日志的 `eval/cfgen/success_rate`。它检验跟踪及取放任务，物理障碍套件使用上面两套专项评测。
-
-| 训练配置 | 验证节点 | 成功数 |
-| --- | ---: | ---: |
-| 早期跨栏 600 条训练参考 | 10000 | 60/60（100%） |
-| 普通混合 800 条训练参考 | 6000 | 80/80（100%） |
-| 实体台面混合 800 条训练参考 | 3000 | 73/80（91.25%） |
-
-实体台面数据来自已记录的 3000 轮检查点。跨栏物理表使用已完成的早期 10k 实验权重，尚无实体台面阶段的同口径 绕行与跨栏对照结果。所有表格均为仿真结果。
+使用同一 `weights_best_val.pt`（`iter 3000`）在低墙调整后的 12 类 V3 室内与锚点基准上评测：
+- **总指标**：**`94/96 (97.92%)` 官方成功 & 严格零碰撞成功**，**`0` 碰障碍/墙/桌柱、`0` 摔倒**，平均终点误差 **`0.1078 m`**。
+- **分项情况**：10 个类别取得 **`8/8 (100.0%)`** 严格零碰撞；仅最窄通道跨障 `hosig_narrow_corridor_hurdle`（`7/8`）与 `scenemi_narrow_s_hurdle`（`7/8`）在 `40 cm` 极限大箱中各出现 1 次 `carry_drop`。

@@ -389,8 +389,10 @@ class Learner:
                                  prev_fk=fk, fk=next_fk, target_fk=target_fk_j).reshape(-1)
         # Consecutive inferred hand loss and a substantially descended box
         # distinguish a confirmed drop from brief loss of a contact.
-        expects_hold = target[:, 37:39].mean(-1) > .5
-        lost = expects_hold & (contacts[:, 2:4].mean(-1) < .5)
+        req_hands = target[:, 37:39] > .5
+        expects_hold = req_hands.any(-1)
+        hand_match = (contacts[:, 2:4] * req_hands.float()).sum(-1) / req_hands.float().sum(-1).clamp_min(1.0)
+        lost = expects_hold & (hand_match < .5)
         slip_frames = torch.where(lost, slip_frames+1, 0.)
         dropped = (slip_frames >= 3) & (after[:, 73] < target[:, 106]-.15)
         bad_box = (after[:, 73] - target[:, 106]).abs() > .5
@@ -691,10 +693,12 @@ def _pack_segments(replay):
 
 def _eval_episode_worker(spec):
     (sim_root, motion_dir, seed, cfgen_ratio, cfgen_goal_noise_std_m,
-     goal_mode, drop_penalty, encoder_width, decoder_width, actor_state, jobs, solid_tables) = spec
+     goal_mode, drop_penalty, encoder_width, decoder_width, actor_state, jobs,
+     solid_tables, place_hold_steps) = spec
     net = _CpuEvalNet(sim_root, goal_mode, drop_penalty, encoder_width, decoder_width, actor_state)
     env = CarryEnv(sim_root, motion_dir, seed=seed, split="val", cfgen_ratio=cfgen_ratio,
-                   cfgen_goal_noise_std_m=cfgen_goal_noise_std_m, v7=net.box_features, solid_tables=solid_tables)
+                   cfgen_goal_noise_std_m=cfgen_goal_noise_std_m, v7=net.box_features,
+                   solid_tables=solid_tables, place_hold_steps=place_hold_steps)
     all_paths = list(env.paths)
     replay = Replay(65536, seed)
     collector = Collector(env, net, replay, np.random.default_rng(seed))
@@ -726,13 +730,15 @@ def _eval_val_pack_worker(spec):
     from .official_pool import load_official_pack
 
     (sim_root, val_pack_path, seed, goal_mode, drop_penalty,
-     encoder_width, decoder_width, actor_state, job_indices, solid_tables) = spec
+     encoder_width, decoder_width, actor_state, job_indices,
+     solid_tables, place_hold_steps) = spec
     val_clips, _ = load_official_pack(val_pack_path)
     subset = tuple(val_clips[i] for i in job_indices)
     del val_clips
     net = _CpuEvalNet(sim_root, goal_mode, drop_penalty, encoder_width, decoder_width, actor_state)
     env = CarryEnv(sim_root, None, seed=seed, split="val", cfgen_ratio=1.0,
-                   cfgen_goal_noise_std_m=0.0, v7=net.box_features, cfgen_pool=subset, solid_tables=solid_tables)
+                   cfgen_goal_noise_std_m=0.0, v7=net.box_features, cfgen_pool=subset,
+                   solid_tables=solid_tables, place_hold_steps=place_hold_steps)
     replay = Replay(max(8192, len(subset) * 2000), seed)
     collector = Collector(env, net, replay, np.random.default_rng(seed))
     ep_records = []
@@ -797,6 +803,7 @@ def _summarize_eval_results(episodes, segments, net, *, ep_records=None, sources
 def validate(net, args):
     eval_workers = getattr(args, "eval_workers", 1)
     solid_tables = bool(getattr(args, "solid_tables", False))
+    place_hold_steps = int(getattr(args, "place_hold_steps", 5))
     val_pack = getattr(args, "val_pack", None)
     if val_pack is not None:
         from .official_pool import load_official_pack
@@ -810,7 +817,7 @@ def validate(net, args):
             actor_state = {k: v.detach().cpu() for k, v in net.actor.state_dict().items()}
             specs = [
                 (args.sim_root, val_pack, args.seed + 811 + idx, args.goal_mode, args.drop_penalty,
-                 args.encoder_width, args.decoder_width, actor_state, bucket, solid_tables)
+                 args.encoder_width, args.decoder_width, actor_state, bucket, solid_tables, place_hold_steps)
                 for idx, bucket in enumerate(buckets) if bucket
             ]
             episodes = Counter()
@@ -827,7 +834,7 @@ def validate(net, args):
             env = CarryEnv(args.sim_root, None, seed=args.seed + 811, split="val",
                            cfgen_ratio=1.0, cfgen_goal_noise_std_m=0.0,
                            v7=getattr(net, "box_features", False), cfgen_pool=val_clips,
-                           solid_tables=solid_tables)
+                           solid_tables=solid_tables, place_hold_steps=place_hold_steps)
             all_pool = env.cfgen_pool
             replay = Replay(max(65536, n_eval * 2000), args.seed + 811)
             collector = Collector(env, net, replay, np.random.default_rng(args.seed + 811))
@@ -857,7 +864,7 @@ def validate(net, args):
         specs = [
             (args.sim_root, args.motion_dir, args.seed + 811 + idx, args.cfgen_ratio, cfgen_std,
              args.goal_mode, args.drop_penalty, args.encoder_width, args.decoder_width,
-             actor_state, bucket, solid_tables)
+             actor_state, bucket, solid_tables, place_hold_steps)
             for idx, bucket in enumerate(buckets) if bucket
         ]
         episodes = Counter()
@@ -871,7 +878,8 @@ def validate(net, args):
     else:
         env = CarryEnv(args.sim_root, args.motion_dir, seed=args.seed+811, split="val",
                        cfgen_ratio=args.cfgen_ratio, cfgen_goal_noise_std_m=cfgen_std,
-                       v7=getattr(net, "box_features", False), solid_tables=solid_tables)
+                       v7=getattr(net, "box_features", False), solid_tables=solid_tables,
+                       place_hold_steps=place_hold_steps)
         replay = Replay(max(65536, args.capacity), args.seed+811)
         collector = Collector(env, net, replay, np.random.default_rng(args.seed+811))
         for source in ("npz", "cfgen"):

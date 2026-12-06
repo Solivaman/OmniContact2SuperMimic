@@ -56,6 +56,19 @@ class HurdleObstacle:
 
 
 @dataclass(frozen=True)
+class VisualGeom:
+    """Visual-only static geometry overlay (contype=0, conaffinity=0)."""
+
+    shape: str  # "box", "cylinder", or "sphere"
+    center: tuple[float, float, float]
+    size: tuple[float, ...]
+    rgba: tuple[float, float, float, float] = (0.7, 0.7, 0.7, 1.0)
+    quat: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
+    name: str = "vis"
+    material: str | None = None
+
+
+@dataclass(frozen=True)
 class ObstacleScene:
     """Collection of static obstacles with 2D/3D planning grid metadata."""
 
@@ -68,6 +81,7 @@ class ObstacleScene:
     source: str = "analytic"
     hurdles: tuple[HurdleObstacle, ...] = ()
     tables: tuple[BoxObstacle, ...] = ()
+    visuals: tuple[VisualGeom, ...] = ()
 
 
 def _aabb_point_sdf_2d(pts_xy: np.ndarray, center_xy: np.ndarray, half_xy: np.ndarray) -> np.ndarray:
@@ -880,6 +894,7 @@ def compile_scene_with_obstacles(
     *,
     headless: bool = True,
     solid_tables: bool = False,
+    visual_style: bool = False,
 ) -> tuple[mj.MjModel, tuple[int, ...]]:
     """Compile the official G1 carry-box MuJoCo model with static colliding obstacles."""
     root = Path(sim_root).resolve()
@@ -969,6 +984,11 @@ def compile_scene_with_obstacles(
             else:
                 raise ValueError(f"Unknown HurdleObstacle shape {h.shape!r}")
             ET.SubElement(obs_body, "geom", attrs)
+
+    if visual_style:
+        from .scene_visuals_v8 import apply_studio_visual_theme_xml
+
+        apply_studio_visual_theme_xml(xml, obstacle_scene, half=half_arr, solid_tables=solid_tables)
 
     with tempfile.TemporaryDirectory(prefix="carry-v8-scene-") as tmp:
         work = Path(tmp)

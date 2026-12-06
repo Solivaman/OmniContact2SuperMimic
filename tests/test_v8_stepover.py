@@ -438,3 +438,121 @@ def test_solid_tables_cli_parsing(tmp_path):
     assert args_from_cli(base_args).solid_tables is False
     assert args_from_cli([*base_args, "--solid-tables"]).solid_tables is True
     assert args_from_cli([*base_args, "--no-solid-tables"]).solid_tables is False
+
+
+def test_solid_table_high_pickup_no_wrist_hit_and_steady_lift():
+    sim_root = _find_sim_root()
+    if sim_root is None:
+        pytest.skip("OmniContact_sim2sim assets not found")
+
+    from carrywm.obstacles_v8 import add_solid_tables_to_scene
+    from carrywm.sim import _scene
+
+    half = np.array([0.10, 0.10, 0.10], dtype=np.float64)
+    ep, scene = make_cat_hurdle_episode(0, half, variant="hurdle1", hurdle_x=1.65, z1=0.69, z2=0.69)
+    scene = add_solid_tables_to_scene(ep, scene)
+    root7 = np.array(ep["root_pos"] + ep["root_quat"], dtype=np.float32)
+    box7 = np.array(ep["init_pos"] + ep["init_quat"], dtype=np.float32)
+    goal = np.asarray(ep["goal_pos"], dtype=np.float32)
+
+    frames, phase, diag = generate_v8_avoid_clip(sim_root, root7, box7, half, goal, scene, mode="coupled")
+    assert diag["reached_goal"] is True
+
+    m = _scene(sim_root, (0.10, 0.10, 0.10), headless=True, solid_tables=True)
+    d = mj.MjData(m)
+    bp = int(m.joint("box").qposadr[0])
+    box_id = int(m.geom("box_geom").id)
+    floor_id = int(mj.mj_name2id(m, mj.mjtObj.mjOBJ_GEOM, "floor"))
+    table_ids = [int(m.body(f"plane_{j}_holder").mocapid[0]) for j in (1, 2)]
+    table_geoms = {int(m.geom(n).id) for n in ("plane_1", "plane_1_pillar", "plane_2", "plane_2_pillar")}
+    d.mocap_pos[table_ids] = np.stack((ep["table1_pos"], ep["table2_pos"]), axis=0)
+
+    min_tbl_dist = np.inf
+    for f in frames[::2]:
+        d.qpos[:3], d.qpos[3:7], d.qpos[7:36], d.qpos[bp : bp + 7] = f[97:100], f[100:104], f[39:68], f[104:111]
+        mj.mj_forward(m, d)
+        for c in d.contact:
+            g1, g2 = int(c.geom1), int(c.geom2)
+            if (g1 in table_geoms and g2 not in table_geoms and g2 not in (box_id, floor_id)) or (
+                g2 in table_geoms and g1 not in table_geoms and g1 not in (box_id, floor_id)
+            ):
+                min_tbl_dist = min(min_tbl_dist, float(c.dist))
+    assert float(min_tbl_dist) >= -0.008
+
+    # Phase 21 must start with >= 10 stationary dwell frames, followed by pure vertical lift-off, then ~0.83 m carry.
+    p21_idx = np.flatnonzero(phase == 21)
+    assert len(p21_idx) >= 40
+    obj_p0 = frames[p21_idx[0], 104:107]
+    obj_p21 = frames[p21_idx, 104:107]
+    dwell_disp = np.linalg.norm(obj_p21 - obj_p0[None, :], axis=1)
+    assert int(np.sum(dwell_disp < 0.005)) >= 10
+
+    dz = obj_p21[:, 2] - obj_p0[2]
+    dxy = np.linalg.norm(obj_p21[:, :2] - obj_p0[None, :2], axis=1)
+    vert_idx = np.flatnonzero(dxy < 0.015)
+    assert float(dz[vert_idx].max()) >= 0.07
+
+    p23_idx = np.flatnonzero(phase == 23)
+    assert 0.80 <= float(frames[p23_idx[0], 106]) <= 0.86
+    assert int((phase == 25).sum()) >= 135
+
+    mask = valid_start_mask(sim_root, frames, half, "cfgen", phase)
+    grasp = (frames[:, 37:39] > 0.5).all(axis=1)
+    assert grasp.any() and float(mask[grasp].mean()) >= 0.90
+
+
+def test_place_hold_steps_requires_standing_hold():
+    pytest.importorskip("mujoco_warp")
+    import torch
+    from carrywm.warp_sim import finish_step_gpu
+
+    state = torch.zeros((1, 84), dtype=torch.float32)
+    state[0, 2] = 0.78
+    state[0, 3] = 1.0  # upright identity quat wxyz
+    state[0, 71:74] = torch.tensor([1.0, 0.0, 0.70], dtype=torch.float32)
+    contacts = torch.zeros((1, 6), dtype=torch.float32)
+    support = torch.tensor([[False, True, False]], dtype=torch.bool)
+    initial_box = torch.tensor([[0.0, 0.0, 0.70]], dtype=torch.float32)
+    goal = torch.tensor([[1.0, 0.0, 0.70]], dtype=torch.float32)
+    goal_on_floor = torch.tensor([False], dtype=torch.bool)
+    clip_len = torch.tensor([200], dtype=torch.long)
+    lifted = torch.tensor([True], dtype=torch.bool)
+    zeros_i = torch.tensor([0], dtype=torch.long)
+    ref_z = torch.tensor([0.78], dtype=torch.float32)
+    ref_r22 = torch.tensor([1.0], dtype=torch.float32)
+
+    # Mid-clip at stable_steps=5 should NOT terminate early when place_hold_steps=100.
+    _, _, _, _, next_stable, done, success, _, _, fallen, _ = finish_step_gpu(
+        state, contacts, support, initial_box, goal, goal_on_floor,
+        torch.tensor([120]), clip_len, lifted, zeros_i, zeros_i, torch.tensor([5]),
+        ref_z=ref_z, ref_r22=ref_r22, place_hold_steps=100,
+    )
+    assert int(next_stable[0]) == 6
+    assert bool(success[0]) is False and bool(done[0]) is False and bool(fallen[0]) is False
+
+    # Holding 100 steps mid-clip triggers success=True.
+    _, _, _, _, next_stable, done, success, _, _, fallen, _ = finish_step_gpu(
+        state, contacts, support, initial_box, goal, goal_on_floor,
+        torch.tensor([120]), clip_len, lifted, zeros_i, zeros_i, torch.tensor([99]),
+        ref_z=ref_z, ref_r22=ref_r22, place_hold_steps=100,
+    )
+    assert int(next_stable[0]) == 100
+    assert bool(success[0]) is True and bool(done[0]) is True
+
+    # At clip end (next_index == clip_len - 1), supported_goal with >= 5 stable steps still succeeds.
+    _, _, _, _, _, done, success, _, timeout, _, _ = finish_step_gpu(
+        state, contacts, support, initial_box, goal, goal_on_floor,
+        torch.tensor([198]), clip_len, lifted, zeros_i, zeros_i, torch.tensor([5]),
+        ref_z=ref_z, ref_r22=ref_r22, place_hold_steps=100,
+    )
+    assert bool(success[0]) is True and bool(done[0]) is True and bool(timeout[0]) is False
+
+    # Falling during post-release hold immediately flags fallen=True & done=True.
+    bad_state = state.clone()
+    bad_state[0, 2] = 0.20
+    _, _, _, _, _, done, success, _, _, fallen, _ = finish_step_gpu(
+        bad_state, contacts, support, initial_box, goal, goal_on_floor,
+        torch.tensor([120]), clip_len, lifted, zeros_i, zeros_i, torch.tensor([20]),
+        ref_z=ref_z, ref_r22=ref_r22, place_hold_steps=100,
+    )
+    assert bool(fallen[0]) is True and bool(done[0]) is True and bool(success[0]) is False

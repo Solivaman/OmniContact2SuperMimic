@@ -98,10 +98,13 @@ def _pd_ctrl(target: wp.array2d[float], qpos: wp.array2d[float], qvel: wp.array2
 def finish_step_gpu(state, contacts, support, initial_box, goal, goal_on_floor,
                     env_index, clip_len, lifted, carried_steps, lost_steps, stable_steps,
                     ref_z=None, ref_r22=None, ref_ankle_z=None, act_ankle_z=None,
-                    swing_z_term_m=0.0):
+                    swing_z_term_m=0.0, place_hold_steps=5):
     """Vectorized torch equivalent of CarryEnv._finish_step across all parallel worlds."""
     if ref_z is None or ref_r22 is None:
         raise ValueError("finish_step_gpu requires ref_z and ref_r22")
+    place_hold_steps = int(place_hold_steps)
+    if place_hold_steps < 5:
+        raise ValueError("place_hold_steps must be at least 5")
     zero_i = env_index.new_zeros(())
     next_index = torch.minimum(env_index + 1, clip_len - 1)
     ground = support[:, 0]
@@ -121,7 +124,8 @@ def finish_step_gpu(state, contacts, support, initial_box, goal, goal_on_floor,
     on_goal_support = torch.where(goal_on_floor, ground, dest)
     supported_goal = next_lifted & on_goal_support & (err < 0.2) & stable & ~hand
     next_stable = torch.where(supported_goal, stable_steps + 1, zero_i)
-    success = next_stable >= 5
+    at_clip_end = next_index == (clip_len - 1)
+    success = (next_stable >= place_hold_steps) | (at_clip_end & supported_goal & (next_stable >= 5))
     off_table = ground & (displacement[:, 2] < -0.08) & ~hand
     lost_grasp = (next_lost >= 3) & (ground | origin | dest)
     drop = (off_table | lost_grasp) & ((err >= 0.2) | ~on_goal_support) & stable
@@ -171,18 +175,19 @@ def _recovery_worker(root_str, root_pose, box_pose, half, goal, v7=False):
         frames, phase = generate_clip(gen, root_pose, box_pose, half, goal)
     except (ValueError, FloatingPointError, np.linalg.LinAlgError):
         return None
-    grasp = np.flatnonzero((frames[:, 37:39] > .5).all(axis=1))
+    grasp = np.flatnonzero((frames[:, 37:39] > .5).any(axis=1))
     if not len(grasp):
         return None
     first = frames[grasp[0]]
-    face, heading, _ = gen._get_target_face_info(box_pose[:3], box_pose[3:7], root_pose[:3], half)
-    targets = gen._grasp_targets(box_pose[:3], face, heading)
-    for i, name in enumerate(("lw_contact", "rw_contact")):
-        palm = first[i * 7:i * 7 + 7]
-        offset = np.array([.1285, .012 if i == 0 else -.012, 0.])
-        pad = palm[:3] + _matrix(palm[3:]) @ offset
-        if np.linalg.norm(pad - targets[name]) > .05:
-            return None
+    if (first[37:39] > .5).all():
+        face, heading, _ = gen._get_target_face_info(box_pose[:3], box_pose[3:7], root_pose[:3], half)
+        targets = gen._grasp_targets(box_pose[:3], face, heading)
+        for i, name in enumerate(("lw_contact", "rw_contact")):
+            palm = first[i * 7:i * 7 + 7]
+            offset = np.array([.1285, .012 if i == 0 else -.012, 0.])
+            pad = palm[:3] + _matrix(palm[3:]) @ offset
+            if np.linalg.norm(pad - targets[name]) > .05:
+                return None
     return frames, phase
 
 
@@ -362,11 +367,14 @@ class WarpCarryWorlds:
                  defer_recovery=False, *, motion_split=None, cfgen_pool=None,
                  reset_sampling="failure", return_sampler_cfg=None, return_max_step_reward=1.0,
                  box_mass_scale_range=(1.0, 1.0), box_friction_range=None,
-                 swing_z_term_m=0.0, solid_tables=False):
+                 swing_z_term_m=0.0, solid_tables=False, place_hold_steps=5):
         if num_envs < 1 or nconmax < 1 or njmax < 1:
             raise ValueError("World count and contact/constraint capacities must be positive")
         if not math.isfinite(swing_z_term_m) or swing_z_term_m < 0.0:
             raise ValueError("swing_z_term_m must be finite and nonnegative")
+        self._place_hold_steps = int(place_hold_steps)
+        if self._place_hold_steps < 5:
+            raise ValueError("place_hold_steps must be at least 5")
         self._swing_z_term_m = float(swing_z_term_m)
         self._solid_tables = bool(solid_tables)
         box_mass_scale_range, box_friction_range = validate_box_dr(
@@ -419,6 +427,7 @@ class WarpCarryWorlds:
             return_device=self.device,
             box_mass_scale_range=box_mass_scale_range, box_friction_range=box_friction_range,
             solid_tables=self._solid_tables,
+            place_hold_steps=self._place_hold_steps,
         )
         prototype._warp_owned = True
         self.stage_sampler = prototype.stage_sampler if v7 else None
@@ -915,6 +924,7 @@ class WarpCarryWorlds:
             self._lost_steps, self._stable_steps, ref_z=ref_z, ref_r22=ref_r22,
             ref_ankle_z=ref_ankle_z, act_ankle_z=act_ankle_z,
             swing_z_term_m=self._swing_z_term_m,
+            place_hold_steps=self._place_hold_steps,
         )
         self._env_index.copy_(next_index)
         self._lifted.copy_(next_lifted)

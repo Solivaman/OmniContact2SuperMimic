@@ -176,10 +176,10 @@ def _teacher(root):
 
 
 def _valid_recovery_grasp(root, frames, half, phase):
-    """Evaluate the full-clip admission rule at the first bilateral grasp only."""
+    """Evaluate the full-clip admission rule at the first held grasp (bilateral or unilateral)."""
     from .geometry_v7 import valid_start_mask
 
-    grasp = np.flatnonzero((frames[:, 37:39] > .5).all(axis=1))
+    grasp = np.flatnonzero((frames[:, 37:39] > .5).any(axis=1))
     if not len(grasp):
         return False
     index = int(grasp[0])
@@ -216,8 +216,11 @@ class CarryEnv:
                  reset_sampling="failure", return_sampler_cfg=None, return_num_envs=1,
                  return_max_step_reward=1.0, return_device="cpu",
                  box_mass_scale_range=(1.0, 1.0), box_friction_range=None,
-                 solid_tables=False):
+                 solid_tables=False, place_hold_steps=5):
         self.solid_tables = bool(solid_tables)
+        self.place_hold_steps = int(place_hold_steps)
+        if self.place_hold_steps < 5:
+            raise ValueError("place_hold_steps must be at least 5")
         if not 0 <= cfgen_ratio <= 1:
             raise ValueError("cfgen_ratio must be a probability")
         if cfgen_goal_noise_std_m is None:
@@ -339,19 +342,20 @@ class CarryEnv:
             frames, phase = generate_clip(gen, root, box, self.half, self.goal)
         except (ValueError, FloatingPointError, np.linalg.LinAlgError):
             return False
-        grasp = np.flatnonzero((frames[:, 37:39] > .5).all(axis=1))
+        grasp = np.flatnonzero((frames[:, 37:39] > .5).any(axis=1))
         if not len(grasp):
             return False
         first = frames[grasp[0]]
-        face, heading, _ = gen._get_target_face_info(box[:3], box[3:7], root[:3], self.half)
-        targets = gen._grasp_targets(box[:3], face, heading)
-        for i, name in enumerate(("lw_contact", "rw_contact")):
-            palm = first[i*7:i*7+7]
-            # IK uses the pad center; ref frames store the palm-link origin.
-            offset = np.array([.1285, .012 if i == 0 else -.012, 0.])
-            pad = palm[:3] + _matrix(palm[3:]) @ offset
-            if np.linalg.norm(pad-targets[name]) > .05:
-                return False
+        if (first[37:39] > .5).all():
+            face, heading, _ = gen._get_target_face_info(box[:3], box[3:7], root[:3], self.half)
+            targets = gen._grasp_targets(box[:3], face, heading)
+            for i, name in enumerate(("lw_contact", "rw_contact")):
+                palm = first[i*7:i*7+7]
+                # IK uses the pad center; ref frames store the palm-link origin.
+                offset = np.array([.1285, .012 if i == 0 else -.012, 0.])
+                pad = palm[:3] + _matrix(palm[3:]) @ offset
+                if np.linalg.norm(pad-targets[name]) > .05:
+                    return False
         self.clip, self.phase = frames, phase
         return True
 
@@ -461,7 +465,7 @@ class CarryEnv:
         # A held suffix needs a carry/drop history, but a box resting on either
         # support must earn its first lift in physical simulation.
         f = self.clip[self.index]
-        if not self.index or not (f[37:39] > .5).all():
+        if not (f[37:39] > .5).any():
             return False
         center = f[104:107]
         extent = np.abs(_matrix(f[107:111])) @ self.half
@@ -543,7 +547,7 @@ class CarryEnv:
         self.context = np.concatenate((self.half, box_mass, box_inertia, box_friction,
                                        self.d.mocap_pos[self.table_ids].ravel())).astype(np.float32)
         self._done = False
-        self._lifted = self._starts_holding() if self.v7 and self.start_index else False
+        self._lifted = self._starts_holding() if self.v7 else False
         self.started_holding = self._lifted
         self._lost_steps = self._stable_steps = 0
         self._carried_steps = 2 if self._lifted else 0
@@ -666,7 +670,10 @@ class CarryEnv:
         on_goal_support = ground if abs(goal_bottom) < abs(goal_bottom-tabletop) else dest
         supported_goal = self._lifted and on_goal_support and err < .2 and stable and not hand
         self._stable_steps = self._stable_steps+1 if supported_goal else 0
-        success = self._stable_steps >= 5
+        at_clip_end = self.index == len(self.clip) - 1
+        success = (self._stable_steps >= self.place_hold_steps) or (
+            at_clip_end and supported_goal and self._stable_steps >= 5
+        )
         off_table = ground and displacement[2] < -.08 and not hand
         lost_grasp = self._lost_steps >= 3 and (ground or origin or dest)
         drop = bool((off_table or lost_grasp) and (err >= .2 or not on_goal_support) and stable)

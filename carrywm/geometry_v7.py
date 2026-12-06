@@ -260,9 +260,13 @@ def valid_start_mask(root, frames, half, source, phase=None):
     local = (pads - frames[:,None,104:107]) @ rot
     hand, legs = distances[:,:2], distances[:,2]
     bilateral = (frames[:,37:39] > .5).all(axis=1)
+    unilateral_r = (frames[:, 37] <= .5) & (frames[:, 38] > .5)
+    unilateral_l = (frames[:, 37] > .5) & (frames[:, 38] <= .5)
     admissible = (legs >= LEG_CLEARANCE) & (hand.min(axis=1) >= -MAX_PENETRATION)
     opposed = _opposed_side_error(local, half, rot) <= FACE_TOL
     admissible &= ~bilateral | (opposed & (hand.max(axis=1) <= CONTACT_GAP))
+    admissible &= ~unilateral_r | (hand[:, 1] <= CONTACT_GAP)
+    admissible &= ~unilateral_l | (hand[:, 0] <= CONTACT_GAP)
     if phase is not None and source in ("cfgen", "recovery"):
         face = _faces(frames[0,104:111], half, frames[0,97:100])[0]
         target = np.stack((face["local_left"], -face["local_left"]))

@@ -55,3 +55,7 @@ wandb/
 /assets/g1/*.urdf
 /assets/g1/meshes/
 /assets/unitree_description/meshes/
+
+# Local OS metadata and evaluation video outputs
+.DS_Store
+/results/

@@ -102,6 +102,8 @@ def configure(parser):
     parser.add_argument('--full-save-every', type=int, default=None,
                         help='Write full resumable checkpoint (including replay/optimizers) every N iterations; '
                              'intermediate --save-every points write lightweight weights.pt')
+    parser.add_argument('--archive-weights-every', type=int, default=1000,
+                        help='Save permanent lightweight weights_iter{N}.pt checkpoint every N iterations (0 disables)')
     parser.add_argument('--box-mass-scale-range', type=float, nargs=2, default=(1.0, 1.0),
                         metavar=('MIN', 'MAX'),
                         help='Uniform training scale range for box mass (with inertia/invweight0 recomputed)')
@@ -130,6 +132,8 @@ def args_from_cli(argv=None, *, configure_parser=configure, world_count=NUM_ENVS
         raise ValueError('eval-workers and cpu-threads must be positive')
     if getattr(args, 'full_save_every', None) is not None and args.full_save_every < 1:
         raise ValueError('full-save-every must be positive')
+    if getattr(args, 'archive_weights_every', 1000) < 0:
+        raise ValueError('archive-weights-every must be nonnegative')
     if args.capacity // args.num_envs < base.WM_STEPS or torch.device(args.device).type != 'cuda':
         raise ValueError('The vector trainer requires CUDA and room for at least eight transitions per world')
     if getattr(args, 'resume', None) is not None and getattr(args, 'init_weights', None) is not None:
@@ -181,6 +185,8 @@ def check_resume(ck, args, version):
         raise ValueError('--resume requires the saved lr_cosine_iters value')
     if bool(ck['config'].get('solid_tables', False)) != bool(getattr(args, 'solid_tables', False)):
         raise ValueError('--resume requires the saved solid_tables value')
+    if int(ck['config'].get('place_hold_steps', 5)) != int(getattr(args, 'place_hold_steps', 5)):
+        raise ValueError('--resume requires the saved place_hold_steps value')
     for key, default in (('optimizer', 'adam'), ('reset_sampling', 'failure')):
         if ck['config'].get(key, default) != getattr(args, key, default):
             raise ValueError(f'--resume requires the saved {key} value')
@@ -337,6 +343,7 @@ def _run(args, version, learner_type):
         box_friction_range=getattr(args, 'box_friction_range', None),
         swing_z_term_m=float(getattr(args, 'swing_z_term_m', 0.0)),
         solid_tables=bool(getattr(args, 'solid_tables', False)),
+        place_hold_steps=int(getattr(args, 'place_hold_steps', 5)),
         **env_kwargs,
     )
     if stage_state is not None:
@@ -392,6 +399,8 @@ def _run(args, version, learner_type):
         )
 
     full_save_every = getattr(args, 'full_save_every', None) or args.save_every
+    archive_every = int(getattr(args, 'archive_weights_every', 1000))
+    best_val_success = -1.0
 
     def make_weights_payload(iteration):
         return dict(
@@ -449,7 +458,12 @@ def _run(args, version, learner_type):
             if env.teacher_history and ep_teacher <= 0.0:
                 env.teacher_history = False
             evaluate = args.eval_every and (iteration % args.eval_every == 0 or iteration == args.iterations)
-            should_save = iteration in (first, args.iterations) or iteration % args.save_every == 0 or iteration % full_save_every == 0
+            should_save = (
+                iteration in (first, args.iterations)
+                or iteration % args.save_every == 0
+                or iteration % full_save_every == 0
+                or (archive_every > 0 and iteration % archive_every == 0)
+            )
             should_log = evaluate or iteration in (first, args.iterations) or iteration % args.log_every == 0
             if should_log:
                 base.sync(device)
@@ -518,10 +532,19 @@ def _run(args, version, learner_type):
             if evaluate:
                 phase = 'evaluation'
                 stats.update(base.validate(net, args))
+                val_succ = stats.get('eval/cfgen/success_rate', stats.get('eval/npz/success_rate'))
+                if val_succ is not None and float(val_succ) >= best_val_success:
+                    best_val_success = float(val_succ)
+                    stats['val/best_success_rate'] = best_val_success
+                    checkpointer.save(lambda: make_weights_payload(iteration), output / 'weights_best_val.pt')
             if should_save:
                 phase = 'checkpoint'
                 is_full_save = (iteration % full_save_every == 0) or (iteration == args.iterations)
                 save(iteration, full=is_full_save)
+                if iteration == args.iterations and is_full_save:
+                    save(iteration, full=False)
+                if archive_every > 0 and (iteration % archive_every == 0 or iteration == args.iterations):
+                    checkpointer.save(lambda: make_weights_payload(iteration), output / f'weights_iter{iteration}.pt')
             if should_log:
                 stats['wall_seconds'] = elapsed + time.monotonic() - start
                 stats.update({f'collect/{k}': v for k, v in collector.episodes.items()})

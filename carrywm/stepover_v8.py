@@ -115,14 +115,17 @@ def build_swing_foot_arc(
     s = np.linspace(0.0, 1.0, int(n_frames), dtype=np.float64)
     # C2 quintic horizontal progress + wider bell vertical clearance profile.
     u = 10.0 * s**3 - 15.0 * s**4 + 6.0 * s**5
-    bell = np.sin(math.pi * s) ** 1.20
+    chunky_clutter = hurdle.shape == "box" and (hurdle.radius_or_hx >= 0.070 or hurdle.z_top >= 0.125)
+    bell = np.sin(math.pi * s) ** (0.80 if chunky_clutter else 1.20)
+    eff_min_clr = max(float(min_sole_clearance), 0.095) if chunky_clutter else float(min_sole_clearance)
+    eff_max_lift = max(float(max_lift_height), 0.43) if chunky_clutter else float(max_lift_height)
 
-    lift_h = max(hurdle.z_top - SOLE_OFFSET_Z + min_sole_clearance + 0.02 - p0[2], 0.16)
+    lift_h = max(hurdle.z_top - SOLE_OFFSET_Z + eff_min_clr + 0.02 - p0[2], 0.16)
     yaw_q = np.tile(_yaw_quat(foot_yaw), (int(n_frames), 1))
 
     best_arc = None
     best_clr = -np.inf
-    for _ in range(18):
+    for _ in range(20):
         arc = (1.0 - u[:, None]) * p0[None, :] + u[:, None] * p1[None, :]
         arc[:, 2] += lift_h * bell
         # Check clearance across the crossing portion (exclude stationary start/land frames).
@@ -131,10 +134,10 @@ def build_swing_foot_arc(
         if clr > best_clr:
             best_clr = clr
             best_arc = arc.copy()
-        if clr >= min_sole_clearance:
+        if clr >= eff_min_clr:
             return arc, float(clr)
         lift_h += 0.015
-        if lift_h > max_lift_height:
+        if lift_h > eff_max_lift:
             break
     return best_arc, float(best_clr)
 
@@ -334,13 +337,16 @@ def plan_carry_stepover_segment(
     obj_rel = obj_p0 - p_start
 
     # Compute landing stride past the hurdle along fwd.
-    stride_m = float(2.0 * hurdle.radius_or_hx + s_pre_dist + s_post_dist)
+    chunky_clutter = hurdle.shape == "box" and (hurdle.radius_or_hx >= 0.070 or hurdle.z_top >= 0.125)
+    eff_post_dist = max(float(s_post_dist), 0.18) if chunky_clutter else float(s_post_dist)
+    stride_m = float(2.0 * hurdle.radius_or_hx + s_pre_dist + eff_post_dist)
     la1 = la0 + np.array([fwd[0] * stride_m, fwd[1] * stride_m, 0.0], dtype=np.float64)
     ra1 = ra0 + np.array([fwd[0] * stride_m, fwd[1] * stride_m, 0.0], dtype=np.float64)
     p_end = p_start + np.array([fwd[0] * stride_m, fwd[1] * stride_m, 0.0], dtype=np.float64)
 
     # Build CAT 3D-SDF-verified swing arcs for lead (left) and trail (right) ankles.
-    n_a, n_b, n_c, n_d, n_e = 14, 30, 14, 30, 14
+    n_swing = 34 if chunky_clutter else 30
+    n_a, n_b, n_c, n_d, n_e = 14, n_swing, 14, n_swing, 14
     la_arc, clr_l = build_swing_foot_arc(
         la0, la1, hurdle, n_b, foot_yaw=yaw, min_sole_clearance=min_sole_clearance
     )
@@ -358,7 +364,8 @@ def plan_carry_stepover_segment(
     lat_shift = 0.055
     p_mid_xy = 0.5 * (p_start[:2] + p_end[:2])
     z_nom = p_start[2]
-    z_dip = z_nom - float(pelvis_crouch_m)
+    eff_crouch = min(float(pelvis_crouch_m), 0.045) if chunky_clutter else float(pelvis_crouch_m)
+    z_dip = z_nom - eff_crouch
 
     idx = 0
     # Substage A: shift weight to right foot, raise box, dip pelvis slightly.
@@ -430,10 +437,13 @@ def plan_carry_stepover_segment(
     cur_q = dof_nom.copy()
     min_leg_box = np.inf
     extra_box_lift = 0.0
+    target_leg_box_clr = 0.024 if chunky_clutter else max(LEG_CLEARANCE + 0.004, 0.021)
+    t_e0 = n_a + n_b + n_c + n_d
 
     for ki, t in enumerate(knot_ids):
+        e_scale = 1.0 if t < t_e0 else (1.0 - 0.5 * (1.0 - math.cos(math.pi * (t - t_e0) / max(n_e - 1, 1))))
         box_p = obj_tgt[t].copy()
-        box_p[2] += extra_box_lift
+        box_p[2] += extra_box_lift * e_scale
         box7 = np.r_[box_p, obj_q0]
         p_sol, qr_sol, q_sol, leg_clr = ik_probe.solve_frame(
             pelvis_target=pelvis_tgt[t],
@@ -450,11 +460,19 @@ def plan_carry_stepover_segment(
             box_pose7=box7,
             stance_side=stance_tags[t],
         )
-        if leg_clr < LEG_CLEARANCE + 0.004:
-            # Raise box slightly if lifted thigh approaches box bottom.
-            extra_box_lift += 0.035
-            box_p[2] += 0.035
-            obj_tgt[t, 2] = box_p[2]
+        retries = 0
+        while (
+            leg_clr < target_leg_box_clr
+            and retries < 4
+            and extra_box_lift < 0.14
+            and (box_p[2] - pelvis_tgt[t, 2]) < 0.42
+        ):
+            # Raise box further if lifted thigh approaches box bottom.
+            step_lift = 0.022
+            if t < t_e0:
+                extra_box_lift += step_lift
+            box_p[2] += step_lift
+            retries += 1
             p_sol, qr_sol, q_sol, leg_clr = ik_probe.solve_frame(
                 pelvis_target=pelvis_tgt[t],
                 yaw=yaw,
@@ -470,8 +488,7 @@ def plan_carry_stepover_segment(
                 box_pose7=np.r_[box_p, obj_q0],
                 stance_side=stance_tags[t],
             )
-        else:
-            obj_tgt[t, 2] = box_p[2]
+        obj_tgt[t, 2] = box_p[2]
 
         min_leg_box = min(min_leg_box, leg_clr)
         knot_p[ki], knot_qrot[ki], knot_q[ki] = p_sol, qr_sol, q_sol

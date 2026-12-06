@@ -33,6 +33,8 @@ def configure(parser):
     parser.add_argument("--swing-z-term-m", type=float, default=0.0)
     parser.add_argument("--solid-tables", action=argparse.BooleanOptionalAction, default=False,
                         help="Enable floor-reaching solid collidable pickup/place tables in Warp & MuJoCo eval")
+    parser.add_argument("--place-hold-steps", type=int, default=5,
+                        help="Consecutive stable post-release steps required before early success termination")
     parser.add_argument("--obs-noise-scale", type=float, default=OBS_NOISE_SCALE)
     parser.add_argument("--critic-norm", action=argparse.BooleanOptionalAction, default=True,
                         help="Normalize Critic inputs online with RunningNorm")
@@ -68,6 +70,8 @@ def configure_objective(args):
         raise ValueError("teacher-init-fraction must be in [0, 1]")
     if args.teacher_decay_iters < 0 or args.teacher_bc_weight < 0 or args.teacher_bc_batch < 1:
         raise ValueError("teacher decay, BC weight, and BC batch size must be valid nonnegative/positive values")
+    if int(getattr(args, "place_hold_steps", 5)) < 5:
+        raise ValueError("place-hold-steps must be at least 5")
     args.tracking_weights = v6_tracking_weights(args.balance_reward_weight)
     args.critic_value_max = v6_value_max(args.balance_reward_weight, extra_weight=args.ankle_pos_weight)
     return args

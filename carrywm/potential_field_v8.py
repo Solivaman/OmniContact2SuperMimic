@@ -483,7 +483,7 @@ def _rollout_once(
     min_body_clearance: float,
     carry_box_bottom_z: float | None = None,
     dt: float = 0.02,
-    max_steps: int = 900,
+    max_steps: int = 1100,
 ) -> tuple[bool, np.ndarray, np.ndarray, dict]:
     scene = pf.scene
     box_local_pts = _box_perimeter_points(box_half_xy)
@@ -636,18 +636,23 @@ def _rollout_once(
         else:
             des_yaw = nav_yaw
 
+        eff_omega_max = 0.78 if mode == "pelvis_only" else omega_max
         yaw_err = _wrap_angle(des_yaw - yaw)
         omega_raw = 2.0 * yaw_err + (k_tau * tau_rep if mode == "coupled" else 0.0)
-        omega_raw = float(np.clip(omega_raw, -omega_max, omega_max))
+        omega_raw = float(np.clip(omega_raw, -eff_omega_max, eff_omega_max))
 
-        # Curvature-speed coupling for Ultra zero-shot tracking stability.
-        v_cap = 0.62 * max(0.28, 1.0 - 0.65 * abs(omega_raw) / omega_max)
-        if dist_goal < 0.25:
-            v_cap = min(v_cap, max(0.18, 2.4 * dist_goal))
+        # Curvature-speed coupling (and clean in-place heading alignment before walking for empty-handed Phase 11).
+        if mode == "pelvis_only" and abs(yaw_err) > 0.55:
+            vx_raw = 0.0
+            vy_raw = 0.0
+        else:
+            v_cap = 0.62 * max(0.28, 1.0 - 0.65 * abs(omega_raw) / eff_omega_max)
+            if dist_goal < 0.25:
+                v_cap = min(v_cap, max(0.18, 2.4 * dist_goal))
 
-        v_local = _rot2(yaw).T @ (v_world_des * v_cap)
-        vx_raw = float(np.clip(v_local[0], -0.15, v_cap))
-        vy_raw = float(np.clip(v_local[1], -0.22, 0.22))
+            v_local = _rot2(yaw).T @ (v_world_des * v_cap)
+            vx_raw = float(np.clip(v_local[0], -0.15, v_cap))
+            vy_raw = float(np.clip(v_local[1], -0.22, 0.22))
 
         vx_cmd = (1.0 - alpha) * vx_f + alpha * vx_raw
         vy_cmd = (1.0 - alpha) * vy_f + alpha * vy_raw
@@ -697,6 +702,9 @@ def _rollout_once(
         if dist_goal < best_dist - 0.01:
             best_dist = dist_goal
             stall_counter = 0
+        elif mode == "pelvis_only" and abs(yaw_err) > 0.55 and abs(omega_cmd) > 0.10:
+            # Intentional in-place heading alignment at start of far approach should not trigger stall abort.
+            pass
         else:
             stall_counter += 1
             if stall_counter > 140:
@@ -812,12 +820,21 @@ def plan_carry_se2_path(
     local_box_xy = np.asarray(local_box_xy, dtype=np.float64).reshape(2)
     box_half_xy = np.asarray(box_half_xy, dtype=np.float64).reshape(2)
 
-    # Escalate inflation radius and repulsive strength if a tight corner causes clearance shortfall.
-    schedules = (
-        (0.34, 0.28, 1.6, 1.8),
-        (0.42, 0.35, 2.2, 2.4),
-        (0.50, 0.42, 3.0, 3.0),
-    )
+    # Escalate inflation radius and repulsive strength if a tight corner causes clearance shortfall,
+    # then fall back to a tighter inflation radius for genuine narrow doorways/hallways.
+    if mode == "pelvis_only":
+        schedules = (
+            (0.26, 0.22, 1.6, 1.6),
+            (0.32, 0.28, 2.2, 2.2),
+            (0.22, 0.18, 1.4, 1.5),
+        )
+    else:
+        schedules = (
+            (0.34, 0.28, 1.6, 1.8),
+            (0.42, 0.35, 2.2, 2.4),
+            (0.50, 0.42, 3.0, 3.0),
+            (0.26, 0.22, 1.8, 2.0),
+        )
     best_attempt = None
     for attempt_idx, (inf_r, d_safe, k_rep, k_tau) in enumerate(schedules):
         try:
